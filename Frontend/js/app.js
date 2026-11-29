@@ -141,8 +141,18 @@ document.addEventListener('DOMContentLoaded', () => {
   initApp();
 });
 
+// Hide splash screen smoothly
+function hideSplash() {
+  const splash = document.getElementById('pageSplash');
+  if (splash) {
+    splash.classList.add('hidden');
+    setTimeout(() => { if (splash.parentNode) splash.parentNode.removeChild(splash); }, 600);
+  }
+}
+
 async function initApp() {
   await loadSettings();
+  hideSplash(); // Page is ready — remove loading screen
   const requiresAuth = activeSettings.require_portal_auth !== false;
   if (requiresAuth) {
     if (portalToken) {
@@ -173,7 +183,21 @@ async function initApp() {
   }
   setupEventListeners();
   checkSavedOrder();
+  startKeepAlive(); // Prevent Render.com cold-start / sleep
 }
+
+// ── Keep-Alive Ping: Prevents Render.com free server from sleeping ───────────
+// Pings the server every 14 minutes so it never hits the 15-min inactivity sleep
+function startKeepAlive() {
+  const PING_INTERVAL_MS = 14 * 60 * 1000; // 14 minutes
+  async function ping() {
+    try {
+      await fetch('/api/settings?_keepalive=1&_t=' + Date.now(), { cache: 'no-store' });
+    } catch (_) { /* silent — network may be offline */ }
+  }
+  setInterval(ping, PING_INTERVAL_MS);
+}
+// ── End Keep-Alive ────────────────────────────────────────────────────────────
 
 // Load Global Settings (Price, UPI ID, Merchant)
 async function loadSettings() {

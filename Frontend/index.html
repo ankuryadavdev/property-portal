@@ -6,8 +6,35 @@
   <title>ग्रामीण भूलेख एवं संपत्ति आईडी पोर्टल | Rural Property ID Portal (Private)</title>
   <meta name="description" content="ग्रामीण भूलेख व संपत्ति आईडी (Property ID) खोजें, सत्यापित करें एवं प्राप्त करें।">
   <link rel="stylesheet" href="css/styles.css?v=4.0">
+  <style>
+    /* ── Page Splash / Boot Loader ───────────────────────────────────────── */
+    #pageSplash {
+      position: fixed; inset: 0; z-index: 999999;
+      background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 60%, #1e40af 100%);
+      display: flex; flex-direction: column;
+      align-items: center; justify-content: center;
+      transition: opacity 0.5s ease, visibility 0.5s ease;
+    }
+    #pageSplash.hidden { opacity: 0; visibility: hidden; pointer-events: none; }
+    .splash-logo { font-size: 3.5rem; margin-bottom: 0.75rem; animation: splashPulse 1.6s ease-in-out infinite; }
+    .splash-title { font-size: 1.3rem; font-weight: 800; color: #fff; margin-bottom: 0.3rem; letter-spacing: -0.01em; }
+    .splash-sub   { font-size: 0.82rem; color: #94a3b8; margin-bottom: 2rem; }
+    .splash-bar   { width: 200px; height: 4px; background: rgba(255,255,255,0.15); border-radius: 9999px; overflow: hidden; }
+    .splash-fill  { height: 100%; background: linear-gradient(90deg, #60a5fa, #3b82f6, #60a5fa); background-size: 200% 100%;
+                    border-radius: 9999px; animation: splashSlide 1.4s linear infinite; }
+    @keyframes splashPulse { 0%,100%{transform:scale(1)} 50%{transform:scale(1.08)} }
+    @keyframes splashSlide  { 0%{background-position:200% 0} 100%{background-position:-200% 0} }
+  </style>
 </head>
 <body>
+
+  <!-- Page Splash Screen (hides once app is ready) -->
+  <div id="pageSplash">
+    <div class="splash-logo">🏠</div>
+    <div class="splash-title">ग्रामीण संपत्ति आईडी पोर्टल</div>
+    <div class="splash-sub">Rural Property ID Portal — Loading...</div>
+    <div class="splash-bar"><div class="splash-fill"></div></div>
+  </div>
 
   <!-- Top Accent & Notification Bar -->
   <div class="portal-top-bar">
