@@ -138,21 +138,25 @@ async function portalFetch(url, options = {}) {
 
 // DOM Elements
 document.addEventListener('DOMContentLoaded', () => {
+  // Safety: force-hide splash after 10 seconds no matter what (network slow / error)
+  setTimeout(hideSplash, 10000);
   initApp();
 });
 
 // Hide splash screen smoothly
 function hideSplash() {
   const splash = document.getElementById('pageSplash');
-  if (splash) {
-    splash.classList.add('hidden');
-    setTimeout(() => { if (splash.parentNode) splash.parentNode.removeChild(splash); }, 600);
-  }
+  if (!splash || splash._hidden) return;
+  splash._hidden = true;
+  splash.classList.add('hidden');
+  setTimeout(() => { if (splash.parentNode) splash.parentNode.removeChild(splash); }, 550);
 }
 
 async function initApp() {
-  await loadSettings();
-  hideSplash(); // Page is ready — remove loading screen
+  try {
+    await loadSettings();
+  } catch (_) { /* continue even if settings fail */ }
+
   const requiresAuth = activeSettings.require_portal_auth !== false;
   if (requiresAuth) {
     if (portalToken) {
@@ -164,19 +168,24 @@ async function initApp() {
         if (data.success && data.valid) {
           portalUser = data.user;
           updatePortalUserUI();
+          hideSplash(); // ✅ Hide AFTER auth confirmed
           await loadDistricts();
           await loadAvailableCoverage();
         } else {
+          hideSplash(); // ✅ Hide before showing login modal
           portalLogout();
         }
       } catch (err) {
+        hideSplash(); // ✅ Hide even on error
         portalLogout();
       }
     } else {
       updatePortalUserUI();
+      hideSplash(); // ✅ Hide, then login modal opens on top
       openPortalAuthModal();
     }
   } else {
+    hideSplash(); // ✅ No auth needed — hide and load data
     updatePortalUserUI();
     await loadDistricts();
     await loadAvailableCoverage();
