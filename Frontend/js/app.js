@@ -583,8 +583,115 @@ function triggerUnlock(propId) {
     return;
   }
   updateStepGuides(3);
-  openPaymentModal(rec.id, rec.owner_name, rec.father_name);
+
+  // Try Razorpay first; fall back to manual UPI+UTR flow if unavailable
+  openRazorpayPayment(rec.id, rec.owner_name, rec.father_name);
 }
+
+// ── Razorpay Auto-Verify Payment Flow ───────────────────────────────────────
+async function openRazorpayPayment(propId, ownerName, fatherName) {
+  // If Razorpay SDK not loaded, fall back to manual flow
+  if (typeof window.Razorpay === 'undefined') {
+    openPaymentModal(propId, ownerName, fatherName);
+    return;
+  }
+
+  try {
+    // Show a brief loading toast
+    showToast('💳 भुगतान प्रक्रिया शुरू हो रही है...', 'info', 3000);
+
+    const mobile = localStorage.getItem('user_saved_mobile') || '';
+    const res = await portalFetch('/api/payments/razorpay-create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ propertyId: propId, userMobile: mobile })
+    });
+    const data = await res.json();
+
+    if (!data.success) {
+      // Razorpay not configured on server — fall back to manual UPI flow
+      console.warn('Razorpay not available, using manual flow:', data.error);
+      openPaymentModal(propId, ownerName, fatherName);
+      return;
+    }
+
+    const rzpOptions = {
+      key: data.razorpay_key,
+      amount: data.amount,
+      currency: data.currency || 'INR',
+      name: data.merchant_name || 'Gharauni Portal',
+      description: `Property ID Unlock — ${ownerName || ''} (${data.village_name || ''})`,
+      order_id: data.razorpay_order_id,
+      prefill: {
+        contact: mobile ? `+91${mobile}` : '',
+      },
+      notes: {
+        internal_order_id: data.internal_order_id
+      },
+      theme: { color: '#2563eb' },
+      handler: async function (response) {
+        // Payment successful on Razorpay side — verify on our backend
+        try {
+          showToast('✅ भुगतान सफल! प्रॉपर्टी आईडी अनलॉक हो रही है...', 'success', 4000);
+          const verifyRes = await portalFetch('/api/payments/razorpay-verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+              internal_order_id: data.internal_order_id,
+              internal_order_token: data.internal_order_token
+            })
+          });
+          const verifyData = await verifyRes.json();
+          if (verifyData.success) {
+            displayUnlockedCertificate(verifyData.order);
+          } else {
+            showToast('❌ वेरिफिकेशन में त्रुटि: ' + verifyData.error, 'error', 6000);
+          }
+        } catch (err) {
+          showToast('❌ प्रॉपर्टी आईडी अनलॉक में त्रुटि। कृपया ऑर्डर ट्रैक करें।', 'error', 6000);
+          console.error('[Razorpay Verify]', err);
+        }
+      },
+      modal: {
+        ondismiss: function () {
+          showToast('भुगतान रद्द किया गया। आप बाद में पुनः प्रयास कर सकते हैं।', 'info', 3000);
+        }
+      }
+    };
+
+    const rzp = new window.Razorpay(rzpOptions);
+    rzp.on('payment.failed', function (response) {
+      showToast('❌ भुगतान विफल: ' + (response.error.description || 'Unknown error'), 'error', 6000);
+    });
+    rzp.open();
+
+  } catch (err) {
+    console.error('[Razorpay Open]', err);
+    // Network/server error — fall back to manual flow
+    openPaymentModal(propId, ownerName, fatherName);
+  }
+}
+
+// Helper: simple toast notification
+function showToast(msg, type = 'info', duration = 3000) {
+  let toast = document.getElementById('rzpToast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'rzpToast';
+    toast.style.cssText = 'position:fixed;bottom:1.5rem;left:50%;transform:translateX(-50%);z-index:999999;padding:0.75rem 1.25rem;border-radius:10px;font-size:0.9rem;font-weight:600;color:#fff;max-width:90vw;text-align:center;box-shadow:0 4px 20px rgba(0,0,0,0.25);transition:opacity 0.3s;';
+    document.body.appendChild(toast);
+  }
+  const colors = { info: '#2563eb', success: '#059669', error: '#dc2626' };
+  toast.style.background = colors[type] || colors.info;
+  toast.style.opacity = '1';
+  toast.textContent = msg;
+  clearTimeout(toast._timer);
+  toast._timer = setTimeout(() => { toast.style.opacity = '0'; }, duration);
+}
+// ── End Razorpay Flow ────────────────────────────────────────────────────────
 
 // Fetch Villagers for selected village
 async function loadVillagers() {

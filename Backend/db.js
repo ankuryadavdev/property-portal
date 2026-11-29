@@ -1502,6 +1502,22 @@ const db = {
     return order;
   },
 
+  // Store Razorpay order ID against our internal order
+  async setOrderRazorpayId(internalOrderId, razorpayOrderId) {
+    if (usePostgres) {
+      await pool.query(
+        'UPDATE orders SET razorpay_order_id = $1 WHERE order_id = $2',
+        [razorpayOrderId, internalOrderId]
+      );
+      return;
+    }
+    const order = localDb.orders.find(o => o.order_id === internalOrderId);
+    if (order) {
+      order.razorpay_order_id = razorpayOrderId;
+      saveLocalDb();
+    }
+  },
+
   async createMissingDataRequest(data) {
     const reqData = {
       state_name: data.state_name || 'Uttar Pradesh',

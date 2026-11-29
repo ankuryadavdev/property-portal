@@ -21,6 +21,20 @@ const {
 } = require('./auth');
 const { securityHeaders } = require('./security_headers');
 const { sendDataRequestNotification } = require('./email_service');
+const crypto = require('crypto');
+
+// Razorpay Integration (Auto-Verify GPay / PhonePe / UPI Payments)
+let razorpayInstance = null;
+function getRazorpay() {
+  if (!razorpayInstance && process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET) {
+    const Razorpay = require('razorpay');
+    razorpayInstance = new Razorpay({
+      key_id: process.env.RAZORPAY_KEY_ID,
+      key_secret: process.env.RAZORPAY_KEY_SECRET
+    });
+  }
+  return razorpayInstance;
+}
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -46,6 +60,9 @@ app.use(cors({
 
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true, limit: '5mb' }));
+
+// Raw body needed for Razorpay webhook signature verification
+app.use('/api/payments/razorpay-webhook', express.raw({ type: 'application/json' }));
 
 // High-Performance In-Memory Route Cache for 1000+ Users/Min Throughput
 const routeCache = new Map();
@@ -458,6 +475,138 @@ app.post('/api/orders/submit-utr', orderUtrLimiter, async (req, res) => {
 
 // 7. Check Order Status (Rate-Limited)
 // 7. Check Order Status / Find Order ID by Mobile & UTR (Rate-Limited)
+
+// ─── RAZORPAY AUTO-VERIFY ROUTES ───────────────────────────────────────────
+
+// 7a. Create Razorpay Order (returns Razorpay order_id for checkout)
+app.post('/api/payments/razorpay-create', requirePortalAuth, propertyUnlockIpLimiter, async (req, res) => {
+  try {
+    const rzp = getRazorpay();
+    if (!rzp) {
+      return res.status(503).json({ success: false, error: 'Razorpay not configured. Please add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET to .env' });
+    }
+    const { propertyId, userMobile } = req.body;
+    if (!propertyId) return res.status(400).json({ success: false, error: 'propertyId is required' });
+
+    const cleanMobile = userMobile ? String(userMobile).replace(/\D/g, '').slice(-10) : '9999999999';
+    const settings = await db.getSettings(false);
+
+    // Create internal order first (to get our order_id as receipt)
+    const internalOrder = await db.createOrder({
+      propertyId: parseInt(propertyId, 10),
+      userMobile: cleanMobile,
+      amount: settings.price || 80.00,
+      upiId: settings.upi_id
+    });
+
+    // Create Razorpay order (amount in paise = ₹ × 100)
+    const rzpOrder = await rzp.orders.create({
+      amount: Math.round((settings.price || 80) * 100),
+      currency: 'INR',
+      receipt: internalOrder.order_id,
+      notes: {
+        property_id: String(propertyId),
+        internal_order_id: internalOrder.order_id,
+        mobile: cleanMobile
+      }
+    });
+
+    // Save razorpay_order_id to our internal order
+    await db.setOrderRazorpayId(internalOrder.order_id, rzpOrder.id);
+
+    res.json({
+      success: true,
+      razorpay_order_id: rzpOrder.id,
+      razorpay_key: process.env.RAZORPAY_KEY_ID,
+      amount: rzpOrder.amount,
+      currency: rzpOrder.currency,
+      internal_order_id: internalOrder.order_id,
+      internal_order_token: internalOrder.order_token,
+      owner_name: internalOrder.owner_name,
+      father_name: internalOrder.father_name,
+      village_name: internalOrder.village_name,
+      merchant_name: settings.merchant_name || 'Gharauni Portal'
+    });
+  } catch (err) {
+    console.error('[Razorpay Create]', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 7b. Verify Razorpay Payment (called from frontend after successful payment)
+app.post('/api/payments/razorpay-verify', requirePortalAuth, async (req, res) => {
+  try {
+    const rzp = getRazorpay();
+    if (!rzp) return res.status(503).json({ success: false, error: 'Razorpay not configured' });
+
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, internal_order_id, internal_order_token } = req.body;
+
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ success: false, error: 'Missing payment verification fields' });
+    }
+
+    // Verify HMAC signature
+    const expectedSig = crypto
+      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest('hex');
+
+    if (expectedSig !== razorpay_signature) {
+      return res.status(400).json({ success: false, error: 'Payment signature mismatch. Verification failed.' });
+    }
+
+    // Auto-approve the internal order
+    const approved = await db.verifyOrderAdmin(internal_order_id, 'verified', `Auto-verified via Razorpay. Payment ID: ${razorpay_payment_id}`);
+    if (!approved) {
+      return res.status(404).json({ success: false, error: 'Internal order not found' });
+    }
+
+    // Return full order with property details revealed
+    const orderData = await db.getOrderForUser(internal_order_id, internal_order_token);
+    res.json({
+      success: true,
+      message: 'Payment verified! Property ID unlocked.',
+      order: orderData
+    });
+  } catch (err) {
+    console.error('[Razorpay Verify]', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 7c. Razorpay Webhook (auto-verify even if user closes browser mid-payment)
+app.post('/api/payments/razorpay-webhook', async (req, res) => {
+  try {
+    const signature = req.headers['x-razorpay-signature'];
+    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+
+    if (webhookSecret) {
+      const expectedSig = crypto
+        .createHmac('sha256', webhookSecret)
+        .update(req.body)
+        .digest('hex');
+      if (expectedSig !== signature) {
+        return res.status(400).json({ error: 'Invalid webhook signature' });
+      }
+    }
+
+    const event = JSON.parse(req.body.toString());
+    if (event.event === 'payment.captured') {
+      const payment = event.payload.payment.entity;
+      const internalOrderId = payment.notes?.internal_order_id || payment.receipt;
+      if (internalOrderId) {
+        await db.verifyOrderAdmin(internalOrderId, 'verified', `Webhook auto-verified. Razorpay Payment ID: ${payment.id}`);
+      }
+    }
+    res.json({ status: 'ok' });
+  } catch (err) {
+    console.error('[Razorpay Webhook]', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── END RAZORPAY ROUTES ───────────────────────────────────────────────────
+
 app.get(['/api/orders/status', '/api/orders/track'], orderStatusLimiter, async (req, res) => {
   try {
     const { orderId, orderToken, mobile, utr, transactionRef } = req.query;
