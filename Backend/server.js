@@ -21,27 +21,7 @@ const {
 } = require('./auth');
 const { securityHeaders } = require('./security_headers');
 const { sendDataRequestNotification } = require('./email_service');
-const crypto = require('crypto');
-
-// Razorpay Integration (Auto-Verify GPay / PhonePe / UPI Payments)
-let razorpayInstance = null;
-function getRazorpay() {
-  const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
-  const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
-  if (!razorpayInstance && keyId && keySecret && !keyId.includes('XXXX') && !keySecret.includes('XXXX')) {
-    try {
-      const Razorpay = require('razorpay');
-      razorpayInstance = new Razorpay({
-        key_id: keyId,
-        key_secret: keySecret
-      });
-    } catch (err) {
-      console.error('[Razorpay Init Error]', err.message);
-      return null;
-    }
-  }
-  return razorpayInstance;
-}
+const razorpayService = require('./razorpay_service');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -424,7 +404,7 @@ app.post('/api/orders/create', propertyUnlockIpLimiter, propertyUnlockMobileLimi
 
     const settings = await db.getSettings(false);
     const order = await db.createOrder({
-      propertyId: parseInt(propertyId, 10),
+      propertyId: String(propertyId).trim(),
       userMobile: cleanMobile || '9999999999',
       amount: settings.price || 80.00,
       upiId: settings.upi_id,
@@ -508,12 +488,19 @@ app.post('/api/orders/submit-utr', orderUtrLimiter, async (req, res) => {
 // 7. Check Order Status (Rate-Limited)
 // 7. Check Order Status / Find Order ID by Mobile & UTR (Rate-Limited)
 
-// ─── RAZORPAY AUTO-VERIFY ROUTES ───────────────────────────────────────────
+// ─── RAZORPAY PRODUCTION PAYMENT LIFECYCLE ROUTES ───────────────────────────
 
-// 7a. Create Razorpay Order (returns Razorpay order_id for checkout)
-app.post('/api/payments/razorpay-create', propertyUnlockIpLimiter, async (req, res) => {
+const paymentVerifyLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 40,
+  message: 'बहुत अधिक पेमेंट सत्यापन प्रयास। कृपया कुछ समय बाद प्रयास करें।'
+});
+
+// 7a. Create or Reuse Razorpay Order (Server-side price, idempotency, duplicate prevention)
+app.post('/api/payments/razorpay-create', propertyUnlockIpLimiter, propertyUnlockMobileLimiter, async (req, res) => {
+  const ip = req.ip || req.connection.remoteAddress || 'unknown';
   try {
-    const rzp = getRazorpay();
+    const rzp = razorpayService.getRazorpayClient();
     if (!rzp) {
       return res.status(503).json({
         success: false,
@@ -521,41 +508,83 @@ app.post('/api/payments/razorpay-create', propertyUnlockIpLimiter, async (req, r
         error: 'ऑनलाइन पेमेंट सेवा अभी अस्थायी रूप से उपलब्ध नहीं है। कृपया थोड़ी देर बाद पुनः प्रयास करें।'
       });
     }
-    const { propertyId, userMobile } = req.body;
-    if (!propertyId) return res.status(400).json({ success: false, error: 'propertyId is required' });
 
-    const cleanMobile = userMobile ? String(userMobile).replace(/\D/g, '').slice(-10) : '9999999999';
+    const { propertyId, userMobile, idempotencyKey: bodyIdempKey } = req.body || {};
+    const cleanPropId = String(propertyId || '').trim();
+    if (!cleanPropId) {
+      return res.status(400).json({ success: false, error: 'संपत्ति चयन आवश्यक है (propertyId is required).' });
+    }
+
+    const cleanMobile = userMobile ? String(userMobile).replace(/\D/g, '').slice(-10) : '';
+    if (!cleanMobile || cleanMobile.length !== 10 || !/^[6-9]\d{9}$/.test(cleanMobile)) {
+      return res.status(400).json({
+        success: false,
+        error: 'कृपया 10 अंकों का मान्य भारतीय मोबाइल नंबर (शुरुआत 6-9) दर्ज करें।'
+      });
+    }
+
+    const idempotencyKey = (req.headers['x-idempotency-key'] || bodyIdempKey || '').toString().trim() || null;
     const settings = await db.getSettings(false);
+    const serverPrice = Number(settings.price) > 0 ? Number(settings.price) : 80.00;
 
-    // Create internal order first (to get our order_id as receipt)
-    const internalOrder = await db.createOrder({
-      propertyId: parseInt(propertyId, 10),
+    // 1. Create or reuse persisted internal order (prevents double-charging & handles idempotency)
+    const { order: internalOrder, reused, alreadyVerified } = await db.createOrReuseRazorpayOrder({
+      propertyId: cleanPropId,
       userMobile: cleanMobile,
-      amount: settings.price || 80.00,
-      upiId: settings.upi_id
+      amount: serverPrice,
+      upiId: settings.upi_id || '',
+      idempotencyKey
     });
 
-    // Create Razorpay order (amount in paise = ₹ × 100)
-    const rzpOrder = await rzp.orders.create({
-      amount: Math.round((settings.price || 80) * 100),
-      currency: 'INR',
-      receipt: internalOrder.order_id,
-      notes: {
-        property_id: String(propertyId),
-        internal_order_id: internalOrder.order_id,
-        mobile: cleanMobile
-      }
-    });
+    if (alreadyVerified) {
+      const unlockedOrder = await db.getOrderForUser(internalOrder.order_id, internalOrder.order_token);
+      await db.logSecurityEvent('razorpay_already_verified_reused', ip, {
+        order_id: internalOrder.order_id,
+        property_id: cleanPropId
+      }, 'success');
+      return res.json({
+        success: true,
+        already_verified: true,
+        message: 'यह प्रॉपर्टी पहले से ही आपके नंबर पर अनलॉक है।',
+        order: unlockedOrder
+      });
+    }
 
-    // Save razorpay_order_id to our internal order
-    await db.setOrderRazorpayId(internalOrder.order_id, rzpOrder.id);
+    // 2. If active unpaid order already has a Razorpay order ID, reuse it (idempotent retry)
+    let rzpOrderId = internalOrder.razorpay_order_id;
+    let rzpAmountPaise = Math.round(Number(internalOrder.amount || serverPrice) * 100);
+    let rzpCurrency = 'INR';
 
-    res.json({
+    if (!rzpOrderId || !reused) {
+      const rzpOrder = await razorpayService.createGatewayOrder({
+        amountRupees: Number(internalOrder.amount || serverPrice),
+        receiptOrderId: internalOrder.order_id,
+        notes: {
+          property_id: String(internalOrder.property_id),
+          internal_order_id: internalOrder.order_id,
+          mobile: cleanMobile
+        }
+      });
+      rzpOrderId = rzpOrder.id;
+      rzpAmountPaise = rzpOrder.amount;
+      rzpCurrency = rzpOrder.currency || 'INR';
+      await db.setOrderRazorpayId(internalOrder.order_id, rzpOrderId);
+    }
+
+    await db.logSecurityEvent('razorpay_order_created', ip, {
+      order_id: internalOrder.order_id,
+      razorpay_order_id: rzpOrderId,
+      reused,
+      amount: rzpAmountPaise / 100
+    }, 'success');
+
+    return res.json({
       success: true,
-      razorpay_order_id: rzpOrder.id,
-      razorpay_key: process.env.RAZORPAY_KEY_ID,
-      amount: rzpOrder.amount,
-      currency: rzpOrder.currency,
+      reused,
+      razorpay_order_id: rzpOrderId,
+      razorpay_key: razorpayService.getPublicKeyId(),
+      amount: rzpAmountPaise,
+      currency: rzpCurrency,
       internal_order_id: internalOrder.order_id,
       internal_order_token: internalOrder.order_token,
       owner_name: internalOrder.owner_name,
@@ -564,28 +593,22 @@ app.post('/api/payments/razorpay-create', propertyUnlockIpLimiter, async (req, r
       merchant_name: settings.merchant_name || 'Gharauni Portal'
     });
   } catch (err) {
+    if (err.code === 'PROPERTY_NOT_FOUND') {
+      return res.status(404).json({ success: false, error: 'चयनित संपत्ति रिकॉर्ड नहीं मिला।' });
+    }
     console.error('[Razorpay Create]', err);
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       error: 'ऑनलाइन पेमेंट शुरू करने में तकनीकी समस्या आई। कृपया थोड़ी देर बाद पुनः प्रयास करें।'
     });
   }
 });
 
-function timingSafeHexEqual(hexA, hexB) {
-  if (!hexA || !hexB || typeof hexA !== 'string' || typeof hexB !== 'string') return false;
-  const bufA = Buffer.from(hexA, 'utf8');
-  const bufB = Buffer.from(hexB, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-// 7b. Verify Razorpay Payment (called from frontend after successful payment)
-app.post('/api/payments/razorpay-verify', async (req, res) => {
+// 7b. Verify Razorpay Checkout Payment (Signature + Server-side Fetch + Amount Validation + Atomic DB Commit)
+app.post('/api/payments/razorpay-verify', paymentVerifyLimiter, async (req, res) => {
   const ip = req.ip || req.connection.remoteAddress || 'unknown';
   try {
-    const rzp = getRazorpay();
-    if (!rzp) {
+    if (!razorpayService.getConfigStatus().configured) {
       return res.status(503).json({
         success: false,
         code: 'PAYMENT_GATEWAY_MAINTENANCE',
@@ -593,128 +616,391 @@ app.post('/api/payments/razorpay-verify', async (req, res) => {
       });
     }
 
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, internal_order_id, internal_order_token } = req.body;
-
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, internal_order_id, internal_order_token } = req.body || {};
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      return res.status(400).json({ success: false, error: 'Missing payment verification fields' });
+      return res.status(400).json({ success: false, error: 'पेमेंट सत्यापन के लिए आवश्यक विवरण अधूरे हैं।' });
     }
 
-    // 1. Constant-time HMAC-SHA256 signature verification using server-side secret
-    const expectedSig = crypto
-      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-      .digest('hex');
-
-    if (!timingSafeHexEqual(expectedSig, String(razorpay_signature))) {
+    // 1. Verify Razorpay Checkout HMAC-SHA256 signature on server
+    const sigValid = razorpayService.verifyCheckoutSignature({
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature
+    });
+    if (!sigValid) {
       await db.logSecurityEvent('razorpay_signature_mismatch', ip, { razorpay_order_id, razorpay_payment_id }, 'blocked');
-      return res.status(400).json({ success: false, error: 'Payment signature mismatch. Verification failed.' });
+      return res.status(400).json({ success: false, error: 'भुगतान हस्ताक्षर सत्यापन विफल (Signature mismatch).' });
     }
 
-    // 2. Verify matching internal order exists and owns this razorpay_order_id
+    // 2. Locate internal order & validate order ownership + token (when provided)
     const targetOrder = await db.getOrderForVerification(internal_order_id, razorpay_order_id);
     if (!targetOrder) {
-      return res.status(404).json({ success: false, error: 'Internal order not found' });
+      return res.status(404).json({ success: false, error: 'ऑर्डर रिकॉर्ड नहीं मिला।' });
+    }
+    if (internal_order_token && targetOrder.order_token !== String(internal_order_token).trim()) {
+      await db.logSecurityEvent('razorpay_token_mismatch', ip, { order_id: targetOrder.order_id }, 'blocked');
+      return res.status(403).json({ success: false, error: 'अमान्य ऑर्डर टोकन।' });
     }
     if (targetOrder.razorpay_order_id && targetOrder.razorpay_order_id !== razorpay_order_id) {
-      await db.logSecurityEvent('razorpay_order_mismatch', ip, { internal_order_id, razorpay_order_id }, 'blocked');
-      return res.status(400).json({ success: false, error: 'Order ID mismatch. Verification failed.' });
+      await db.logSecurityEvent('razorpay_order_mismatch', ip, { order_id: targetOrder.order_id, razorpay_order_id }, 'blocked');
+      return res.status(400).json({ success: false, error: 'ऑर्डर आईडी मेल नहीं खाती।' });
     }
 
-    // 3. Fetch authoritative payment details directly from Razorpay API
-    const paymentInfo = await rzp.payments.fetch(razorpay_payment_id);
-    if (!paymentInfo || paymentInfo.order_id !== razorpay_order_id) {
-      return res.status(400).json({ success: false, error: 'Razorpay payment does not match order.' });
-    }
-    if (paymentInfo.status !== 'captured' && paymentInfo.status !== 'authorized') {
-      return res.status(400).json({ success: false, error: `Payment not completed (status: ${paymentInfo.status})` });
-    }
+    // 3. Never trust frontend status alone: fetch authoritative payment from Razorpay API
     const expectedPaise = Math.round((Number(targetOrder.amount) || 80) * 100);
-    if (Number(paymentInfo.amount) < expectedPaise) {
-      return res.status(400).json({ success: false, error: 'Paid amount is less than required fee.' });
+    const verification = await razorpayService.verifyAndFetchPayment({
+      razorpayOrderId: razorpay_order_id,
+      razorpayPaymentId: razorpay_payment_id,
+      expectedAmountPaise: expectedPaise
+    });
+
+    if (!verification.ok) {
+      if (verification.status === 'pending') {
+        await db.updateRazorpayOrderStatus({
+          internalOrderId: targetOrder.order_id,
+          razorpayOrderId: razorpay_order_id,
+          status: 'pending',
+          failureReason: verification.reason,
+          paymentInfo: verification.paymentInfo,
+          source: 'verify_pending'
+        });
+        return res.status(202).json({
+          success: false,
+          status: 'pending',
+          error: 'भुगतान बैंक/UPI से पुष्टि की प्रतीक्षा में है। कृपया कुछ सेकंड प्रतीक्षा करें।'
+        });
+      }
+
+      await db.updateRazorpayOrderStatus({
+        internalOrderId: targetOrder.order_id,
+        razorpayOrderId: razorpay_order_id,
+        status: 'failed',
+        failureReason: verification.reason,
+        paymentInfo: verification.paymentInfo,
+        source: 'verify_rejected'
+      });
+      await db.logSecurityEvent('razorpay_verify_rejected', ip, {
+        order_id: targetOrder.order_id,
+        razorpay_payment_id,
+        reason: verification.reason
+      }, 'failed');
+      return res.status(400).json({
+        success: false,
+        status: 'failed',
+        error: verification.reason || 'भुगतान सत्यापित नहीं हो सका।'
+      });
     }
 
-    // 4. Persist full payment details & mark order verified
+    // 4. Persist atomically with DB transaction & duplicate payment guard
     const approved = await db.completeRazorpayPayment({
       internalOrderId: targetOrder.order_id,
       razorpayOrderId: razorpay_order_id,
       razorpayPaymentId: razorpay_payment_id,
-      paymentInfo,
+      paymentInfo: verification.paymentInfo,
       source: 'checkout'
     });
 
     if (!approved) {
-      return res.status(500).json({ success: false, error: 'Failed to save payment record' });
+      return res.status(500).json({ success: false, error: 'पेमेंट रिकॉर्ड सेव करने में त्रुटि।' });
     }
 
     await db.logSecurityEvent('razorpay_payment_verified', ip, {
       order_id: approved.order_id,
       razorpay_payment_id,
-      method: paymentInfo.method,
-      amount: Number(paymentInfo.amount) / 100
+      idempotent: Boolean(approved._idempotent),
+      method: verification.paymentInfo.method,
+      amount: Number(verification.paymentInfo.amount) / 100
     }, 'success');
 
-    // Return full order with property details revealed
-    const orderData = await db.getOrderForUser(approved.order_id, internal_order_token || approved.order_token);
-    res.json({
+    const orderData = await db.getOrderForUser(approved.order_id, approved.order_token);
+    return res.json({
       success: true,
+      idempotent: Boolean(approved._idempotent),
       message: 'Payment verified! Property ID unlocked.',
       order: orderData
     });
   } catch (err) {
+    if (err.code === 'DUPLICATE_PAYMENT') {
+      await db.logSecurityEvent('razorpay_duplicate_payment_blocked', ip, { error: err.message }, 'blocked');
+      return res.status(409).json({ success: false, code: 'DUPLICATE_PAYMENT', error: err.message });
+    }
     console.error('[Razorpay Verify]', err);
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       error: 'पेमेंट सत्यापन में तकनीकी समस्या आई। कृपया ऑर्डर ट्रैक करें या सहायता से संपर्क करें।'
     });
   }
 });
 
-// 7c. Razorpay Webhook (auto-verify even if user closes browser mid-payment)
+// 7c. Reconcile Interrupted / Pending / Failed Razorpay Order directly against Razorpay API
+app.post('/api/payments/razorpay-reconcile', paymentVerifyLimiter, async (req, res) => {
+  const ip = req.ip || req.connection.remoteAddress || 'unknown';
+  try {
+    const { internal_order_id, internal_order_token } = req.body || {};
+    if (!internal_order_id || !internal_order_token) {
+      return res.status(400).json({ success: false, error: 'ऑर्डर आईडी और टोकन आवश्यक हैं।' });
+    }
+
+    const order = await db.getOrderForVerification(String(internal_order_id).trim(), null);
+    if (!order || order.order_token !== String(internal_order_token).trim()) {
+      return res.status(404).json({ success: false, error: 'मान्य ऑर्डर नहीं मिला।' });
+    }
+
+    if (order.status === 'verified') {
+      const unlocked = await db.getOrderForUser(order.order_id, order.order_token);
+      return res.json({ success: true, status: 'verified', order: unlocked });
+    }
+
+    if (!order.razorpay_order_id || !razorpayService.getConfigStatus().configured) {
+      return res.json({ success: false, status: order.status, error: order.failure_reason || 'भुगतान अभी पूर्ण नहीं हुआ है।' });
+    }
+
+    const expectedPaise = Math.round((Number(order.amount) || 80) * 100);
+    const result = await razorpayService.reconcileOrderWithRazorpay({
+      razorpayOrderId: order.razorpay_order_id,
+      expectedAmountPaise: expectedPaise
+    });
+
+    if (result.state === 'verified' && result.paymentInfo) {
+      const approved = await db.completeRazorpayPayment({
+        internalOrderId: order.order_id,
+        razorpayOrderId: order.razorpay_order_id,
+        razorpayPaymentId: result.paymentInfo.id,
+        paymentInfo: result.paymentInfo,
+        source: 'reconcile'
+      });
+      await db.logSecurityEvent('razorpay_reconciled_verified', ip, {
+        order_id: order.order_id,
+        razorpay_payment_id: result.paymentInfo.id
+      }, 'success');
+      const unlocked = await db.getOrderForUser(approved.order_id, approved.order_token);
+      return res.json({ success: true, status: 'verified', order: unlocked });
+    }
+
+    if (result.state === 'pending') {
+      await db.updateRazorpayOrderStatus({
+        internalOrderId: order.order_id,
+        razorpayOrderId: order.razorpay_order_id,
+        status: 'pending',
+        failureReason: result.reason,
+        paymentInfo: result.paymentInfo,
+        source: 'reconcile'
+      });
+      return res.status(202).json({
+        success: false,
+        status: 'pending',
+        error: 'भुगतान बैंक/UPI द्वारा प्रोसेस किया जा रहा है। कृपया प्रतीक्षा करें।'
+      });
+    }
+
+    if (result.state === 'failed') {
+      await db.updateRazorpayOrderStatus({
+        internalOrderId: order.order_id,
+        razorpayOrderId: order.razorpay_order_id,
+        status: 'failed',
+        failureReason: result.reason,
+        paymentInfo: result.paymentInfo,
+        source: 'reconcile'
+      });
+      return res.json({
+        success: false,
+        status: 'failed',
+        error: result.reason || 'भुगतान असफल रहा। कृपया पुनः प्रयास करें।'
+      });
+    }
+
+    return res.json({ success: false, status: order.status, error: result.reason || 'भुगतान अभी लंबित है।' });
+  } catch (err) {
+    if (err.code === 'DUPLICATE_PAYMENT') {
+      return res.status(409).json({ success: false, code: 'DUPLICATE_PAYMENT', error: err.message });
+    }
+    console.error('[Razorpay Reconcile]', err);
+    return res.status(500).json({ success: false, error: 'भुगतान स्थिति जांचने में तकनीकी त्रुटि।' });
+  }
+});
+
+// 7d. Handle User Cancelled Checkout (checks Razorpay first in case UPI finished in background)
+app.post('/api/payments/razorpay-cancel', paymentVerifyLimiter, async (req, res) => {
+  const ip = req.ip || req.connection.remoteAddress || 'unknown';
+  try {
+    const { internal_order_id, internal_order_token } = req.body || {};
+    if (!internal_order_id || !internal_order_token) {
+      return res.status(400).json({ success: false, error: 'Order ID and token required' });
+    }
+
+    const order = await db.getOrderForVerification(String(internal_order_id).trim(), null);
+    if (!order || order.order_token !== String(internal_order_token).trim()) {
+      return res.status(404).json({ success: false, error: 'Order not found' });
+    }
+
+    if (order.status === 'verified') {
+      const unlocked = await db.getOrderForUser(order.order_id, order.order_token);
+      return res.json({ success: true, status: 'verified', order: unlocked });
+    }
+
+    // Reconcile with Razorpay first so background UPI completion is never wrongly marked cancelled
+    if (order.razorpay_order_id && razorpayService.getConfigStatus().configured) {
+      const expectedPaise = Math.round((Number(order.amount) || 80) * 100);
+      const recon = await razorpayService.reconcileOrderWithRazorpay({
+        razorpayOrderId: order.razorpay_order_id,
+        expectedAmountPaise: expectedPaise
+      });
+      if (recon.state === 'verified' && recon.paymentInfo) {
+        const approved = await db.completeRazorpayPayment({
+          internalOrderId: order.order_id,
+          razorpayOrderId: order.razorpay_order_id,
+          razorpayPaymentId: recon.paymentInfo.id,
+          paymentInfo: recon.paymentInfo,
+          source: 'cancel_reconcile'
+        });
+        const unlocked = await db.getOrderForUser(approved.order_id, approved.order_token);
+        return res.json({ success: true, status: 'verified', order: unlocked });
+      }
+      if (recon.state === 'pending') {
+        await db.updateRazorpayOrderStatus({
+          internalOrderId: order.order_id,
+          status: 'pending',
+          failureReason: recon.reason,
+          paymentInfo: recon.paymentInfo,
+          source: 'cancel_reconcile'
+        });
+        return res.json({ success: false, status: 'pending', message: 'Payment pending confirmation' });
+      }
+    }
+
+    const updated = await db.updateRazorpayOrderStatus({
+      internalOrderId: order.order_id,
+      status: 'cancelled',
+      failureReason: 'User closed checkout window before completing payment',
+      source: 'user_dismiss'
+    });
+    await db.logSecurityEvent('razorpay_payment_cancelled', ip, { order_id: order.order_id }, 'cancelled');
+
+    return res.json({ success: true, status: updated?.status || 'cancelled' });
+  } catch (err) {
+    console.error('[Razorpay Cancel]', err);
+    return res.status(500).json({ success: false, error: 'Failed to update cancellation status' });
+  }
+});
+
+// 7e. Razorpay Server-to-Server Webhook (Authoritative backup for interrupted/pending/failed/refunded events)
 app.post('/api/payments/razorpay-webhook', async (req, res) => {
   const ip = req.ip || req.connection.remoteAddress || 'unknown';
   try {
     const signature = req.headers['x-razorpay-signature'];
-    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
-
-    if (!webhookSecret) {
+    if (!razorpayService.getConfigStatus().hasWebhookSecret) {
       console.error('[Razorpay Webhook] RAZORPAY_WEBHOOK_SECRET is not configured');
       return res.status(503).json({ error: 'Webhook secret not configured on server' });
     }
 
     const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body || {}));
-    const expectedSig = crypto
-      .createHmac('sha256', webhookSecret)
-      .update(rawBody)
-      .digest('hex');
-
-    if (!timingSafeHexEqual(expectedSig, String(signature || ''))) {
+    if (!razorpayService.verifyWebhookSignature(rawBody, signature)) {
       await db.logSecurityEvent('razorpay_webhook_invalid_sig', ip, {}, 'blocked');
       return res.status(400).json({ error: 'Invalid webhook signature' });
     }
 
     const event = JSON.parse(rawBody.toString('utf8'));
-    if (event.event === 'payment.captured' || event.event === 'order.paid') {
-      const payment = event.payload?.payment?.entity;
-      if (payment) {
-        const internalOrderId = payment.notes?.internal_order_id || null;
-        await db.completeRazorpayPayment({
-          internalOrderId,
-          razorpayOrderId: payment.order_id,
-          razorpayPaymentId: payment.id,
-          paymentInfo: payment,
-          source: 'webhook'
+    const eventType = event.event;
+    const payment = event.payload?.payment?.entity || null;
+    const orderEntity = event.payload?.order?.entity || null;
+    const refundEntity = event.payload?.refund?.entity || null;
+
+    if ((eventType === 'payment.captured' || eventType === 'order.paid' || eventType === 'payment.authorized') && payment) {
+      const internalOrderId = payment.notes?.internal_order_id || orderEntity?.receipt || null;
+      const targetOrder = await db.getOrderForVerification(internalOrderId, payment.order_id);
+
+      if (targetOrder) {
+        const expectedPaise = Math.round((Number(targetOrder.amount) || 80) * 100);
+        const validation = await razorpayService.validateAndCapturePaymentObject(payment, {
+          razorpayOrderId: targetOrder.razorpay_order_id || payment.order_id,
+          expectedAmountPaise: expectedPaise,
+          expectedCurrency: 'INR'
         });
-        await db.logSecurityEvent('razorpay_webhook_captured', ip, {
+
+        if (validation.ok) {
+          await db.completeRazorpayPayment({
+            internalOrderId: targetOrder.order_id,
+            razorpayOrderId: payment.order_id,
+            razorpayPaymentId: validation.paymentInfo.id,
+            paymentInfo: validation.paymentInfo,
+            source: 'webhook'
+          });
+          await db.logSecurityEvent('razorpay_webhook_captured', ip, {
+            event: eventType,
+            order_id: targetOrder.order_id,
+            razorpay_payment_id: validation.paymentInfo.id
+          }, 'success');
+        } else if (validation.status === 'pending') {
+          await db.updateRazorpayOrderStatus({
+            internalOrderId: targetOrder.order_id,
+            razorpayOrderId: payment.order_id,
+            status: 'pending',
+            failureReason: validation.reason,
+            paymentInfo: payment,
+            source: 'webhook'
+          });
+        } else {
+          await db.updateRazorpayOrderStatus({
+            internalOrderId: targetOrder.order_id,
+            razorpayOrderId: payment.order_id,
+            status: 'failed',
+            failureReason: validation.reason,
+            paymentInfo: payment,
+            source: 'webhook'
+          });
+          await db.logSecurityEvent('razorpay_webhook_rejected', ip, {
+            event: eventType,
+            order_id: targetOrder.order_id,
+            reason: validation.reason
+          }, 'blocked');
+        }
+      }
+    } else if (eventType === 'payment.failed' && payment) {
+      const internalOrderId = payment.notes?.internal_order_id || null;
+      const reason = payment.error_description || payment.error_reason || 'Payment failed';
+      await db.updateRazorpayOrderStatus({
+        internalOrderId,
+        razorpayOrderId: payment.order_id,
+        status: 'failed',
+        failureReason: reason,
+        paymentInfo: payment,
+        source: 'webhook'
+      });
+      await db.logSecurityEvent('razorpay_webhook_failed', ip, {
+        internalOrderId,
+        razorpay_order_id: payment.order_id,
+        razorpay_payment_id: payment.id,
+        reason
+      }, 'failed');
+    } else if ((eventType === 'refund.processed' || eventType === 'refund.created') && (refundEntity || payment)) {
+      const rzpPayId = refundEntity?.payment_id || payment?.id;
+      const rzpOrderId = payment?.order_id || null;
+      const internalOrderId = payment?.notes?.internal_order_id || null;
+      if (internalOrderId || rzpOrderId) {
+        await db.updateRazorpayOrderStatus({
           internalOrderId,
-          razorpay_order_id: payment.order_id,
-          razorpay_payment_id: payment.id
+          razorpayOrderId: rzpOrderId,
+          status: 'refunded',
+          failureReason: `Refund ${refundEntity?.status || 'processed'} (${refundEntity?.id || rzpPayId || ''})`,
+          paymentInfo: payment,
+          source: 'webhook_refund'
+        });
+        await db.logSecurityEvent('razorpay_webhook_refunded', ip, {
+          internalOrderId,
+          razorpay_payment_id: rzpPayId,
+          refund_id: refundEntity?.id
         }, 'success');
       }
     }
-    res.json({ status: 'ok' });
+
+    return res.json({ status: 'ok' });
   } catch (err) {
+    if (err.code === 'DUPLICATE_PAYMENT') {
+      await db.logSecurityEvent('razorpay_webhook_duplicate_payment', ip, { error: err.message }, 'blocked');
+      return res.status(200).json({ status: 'duplicate_ignored' });
+    }
     console.error('[Razorpay Webhook]', err);
-    res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Webhook processing failed' });
   }
 });
 

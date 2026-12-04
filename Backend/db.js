@@ -416,7 +416,7 @@ async function initDB() {
         id SERIAL PRIMARY KEY,
         order_id VARCHAR(50) UNIQUE NOT NULL,
         order_token VARCHAR(100) UNIQUE NOT NULL,
-        property_id INTEGER NOT NULL,
+        property_id VARCHAR(100) NOT NULL,
         property_card_id VARCHAR(100) NOT NULL,
         owner_name VARCHAR(255) NOT NULL,
         father_name VARCHAR(255),
@@ -429,6 +429,7 @@ async function initDB() {
         transaction_ref VARCHAR(100),
         status VARCHAR(30) DEFAULT 'pending',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         verified_at TIMESTAMP,
         admin_notes TEXT,
         razorpay_order_id VARCHAR(100),
@@ -436,15 +437,27 @@ async function initDB() {
         payment_gateway VARCHAR(50),
         payment_method VARCHAR(50),
         user_email VARCHAR(150),
-        payment_details JSONB
+        payment_details JSONB,
+        failure_reason TEXT,
+        idempotency_key VARCHAR(120)
       );
 
+      DO $$ BEGIN
+        ALTER TABLE orders ALTER COLUMN property_id TYPE VARCHAR(100) USING property_id::text;
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END $$;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS razorpay_order_id VARCHAR(100);
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS razorpay_payment_id VARCHAR(100);
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_gateway VARCHAR(50);
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_method VARCHAR(50);
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS user_email VARCHAR(150);
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_details JSONB;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS failure_reason TEXT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(120);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_rzp_payment_id_unique ON orders(razorpay_payment_id) WHERE razorpay_payment_id IS NOT NULL AND razorpay_payment_id <> '';
+      CREATE INDEX IF NOT EXISTS idx_orders_rzp_order_id ON orders(razorpay_order_id);
+      CREATE INDEX IF NOT EXISTS idx_orders_idempotency_key ON orders(idempotency_key);
 
       CREATE TABLE IF NOT EXISTS missing_data_requests (
         id SERIAL PRIMARY KEY,
@@ -1430,22 +1443,34 @@ const db = {
         is_unlocked: true
       };
     } else {
+      const statusMessages = {
+        pending_payment: 'Payment initiated. Waiting for completion.',
+        pending: 'Payment verification in progress.',
+        failed: order.failure_reason || 'Payment failed. Please retry.',
+        cancelled: 'Payment was cancelled before completion.',
+        refunded: 'Payment has been refunded.',
+        rejected: 'Payment verification rejected. Please contact support.'
+      };
       return {
         order_id: order.order_id,
         order_token: order.order_token,
+        property_id: order.property_id,
         owner_name: order.owner_name,
         father_name: order.father_name,
+        village_code: order.village_code,
         village_name: order.village_name,
         district_name: order.district_name,
         amount: order.amount,
         user_mobile: order.user_mobile,
         transaction_ref: order.transaction_ref,
+        razorpay_order_id: order.razorpay_order_id || null,
+        payment_gateway: order.payment_gateway || null,
+        failure_reason: order.failure_reason || null,
         status: order.status,
         created_at: order.created_at,
+        updated_at: order.updated_at || null,
         is_unlocked: false,
-        message: order.status === 'pending' 
-          ? 'Payment submitted. Pending admin verification.' 
-          : 'Payment verification rejected. Please contact support.'
+        message: statusMessages[order.status] || 'Payment status pending.'
       };
     }
   },
@@ -1566,6 +1591,149 @@ const db = {
     if (order) saveLocalDb();
   },
 
+  // Create or reuse a persisted Razorpay order with idempotency & duplicate-unlock protection
+  async createOrReuseRazorpayOrder({ propertyId, userMobile, amount, upiId = '', idempotencyKey = null }) {
+    const prop = await this.getPropertyById(String(propertyId).trim());
+    if (!prop) {
+      const err = new Error('Property record not found.');
+      err.code = 'PROPERTY_NOT_FOUND';
+      throw err;
+    }
+
+    const cleanPropId = String(prop.id);
+    const cleanMobile = String(userMobile || '').replace(/\D/g, '').slice(-10);
+    const cleanAmount = parseFloat((Number(amount) || 80).toFixed(2));
+    const cleanIdemp = idempotencyKey ? String(idempotencyKey).trim().slice(0, 120) : null;
+    const reuseWindowMs = 15 * 60 * 1000;
+
+    if (usePostgres) {
+      // 1. Idempotency key check
+      if (cleanIdemp) {
+        const byKey = await pool.query(
+          `SELECT * FROM orders WHERE idempotency_key = $1 AND property_id = $2 ORDER BY id DESC LIMIT 1`,
+          [cleanIdemp, cleanPropId]
+        );
+        if (byKey.rows.length > 0) {
+          const existing = byKey.rows[0];
+          return { order: existing, reused: true, alreadyVerified: existing.status === 'verified' };
+        }
+      }
+
+      // 2. Prevent duplicate payment if this mobile already unlocked this property
+      if (cleanMobile && cleanMobile.length === 10 && cleanMobile !== '9999999999') {
+        const verifiedRes = await pool.query(
+          `SELECT * FROM orders WHERE property_id = $1 AND user_mobile = $2 AND status = 'verified' ORDER BY id DESC LIMIT 1`,
+          [cleanPropId, cleanMobile]
+        );
+        if (verifiedRes.rows.length > 0) {
+          return { order: verifiedRes.rows[0], reused: true, alreadyVerified: true };
+        }
+
+        // 3. Reuse active unpaid Razorpay order if amount matches and < 15m old
+        const activeRes = await pool.query(
+          `SELECT * FROM orders WHERE property_id = $1 AND user_mobile = $2 AND payment_gateway = 'razorpay' AND status = 'pending_payment' AND razorpay_order_id IS NOT NULL ORDER BY id DESC LIMIT 1`,
+          [cleanPropId, cleanMobile]
+        );
+        if (activeRes.rows.length > 0) {
+          const active = activeRes.rows[0];
+          const ageMs = Date.now() - new Date(active.created_at).getTime();
+          if (ageMs < reuseWindowMs && Number(active.amount) === cleanAmount) {
+            return { order: active, reused: true, alreadyVerified: false };
+          }
+        }
+      }
+
+      const crypto = require('crypto');
+      const orderId = 'PROP-' + Date.now().toString(36).toUpperCase() + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+      const orderToken = crypto.randomBytes(24).toString('hex');
+      const res = await pool.query(`
+        INSERT INTO orders (
+          order_id, order_token, property_id, property_card_id, owner_name, father_name,
+          village_code, village_name, district_name, user_mobile, amount, upi_id,
+          status, payment_gateway, idempotency_key
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending_payment', 'razorpay', $13)
+        RETURNING *
+      `, [
+        orderId, orderToken, cleanPropId, prop.property_card_id || '',
+        prop.owner_name || '', prop.father_name || '', prop.village_code || '',
+        prop.village_name || '', prop.district_name || '', cleanMobile || '9999999999',
+        cleanAmount, upiId || '', cleanIdemp
+      ]);
+      return { order: res.rows[0], reused: false, alreadyVerified: false };
+    }
+
+    // Local JSON Store
+    loadLocalDbFromDisk();
+
+    if (cleanIdemp) {
+      const byKey = localDb.orders.slice().reverse().find(o => o.idempotency_key === cleanIdemp && String(o.property_id) === cleanPropId);
+      if (byKey) {
+        return { order: byKey, reused: true, alreadyVerified: byKey.status === 'verified' };
+      }
+    }
+
+    if (cleanMobile && cleanMobile.length === 10 && cleanMobile !== '9999999999') {
+      const verifiedOrder = localDb.orders.slice().reverse().find(o =>
+        String(o.property_id) === cleanPropId &&
+        o.user_mobile === cleanMobile &&
+        o.status === 'verified'
+      );
+      if (verifiedOrder) {
+        return { order: verifiedOrder, reused: true, alreadyVerified: true };
+      }
+
+      const activeOrder = localDb.orders.slice().reverse().find(o =>
+        String(o.property_id) === cleanPropId &&
+        o.user_mobile === cleanMobile &&
+        o.payment_gateway === 'razorpay' &&
+        o.status === 'pending_payment' &&
+        Boolean(o.razorpay_order_id)
+      );
+      if (activeOrder) {
+        const ageMs = Date.now() - new Date(activeOrder.created_at).getTime();
+        if (ageMs < reuseWindowMs && Number(activeOrder.amount) === cleanAmount) {
+          return { order: activeOrder, reused: true, alreadyVerified: false };
+        }
+      }
+    }
+
+    const crypto = require('crypto');
+    const orderId = 'PROP-' + Date.now().toString(36).toUpperCase() + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+    const orderToken = crypto.randomBytes(24).toString('hex');
+    const nowIso = new Date().toISOString();
+
+    const newOrder = {
+      id: localDb.orders.length + 1,
+      order_id: orderId,
+      order_token: orderToken,
+      property_id: cleanPropId,
+      property_card_id: prop.property_card_id || '',
+      owner_name: prop.owner_name || 'अज्ञात',
+      father_name: prop.father_name || '',
+      village_code: prop.village_code || '',
+      village_name: prop.village_name || '',
+      district_name: prop.district_name || '',
+      user_mobile: cleanMobile || '9999999999',
+      amount: cleanAmount,
+      upi_id: upiId || '',
+      transaction_ref: null,
+      razorpay_order_id: null,
+      razorpay_payment_id: null,
+      payment_gateway: 'razorpay',
+      payment_method: null,
+      idempotency_key: cleanIdemp,
+      status: 'pending_payment',
+      failure_reason: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+      verified_at: null,
+      admin_notes: ''
+    };
+    localDb.orders.push(newOrder);
+    saveLocalDb();
+    return { order: newOrder, reused: false, alreadyVerified: false };
+  },
+
   // Fetch raw order by internal order_id or razorpay_order_id (for Razorpay verification)
   async getOrderForVerification(internalOrderId, razorpayOrderId) {
     if (usePostgres) {
@@ -1582,8 +1750,89 @@ const db = {
     ) || null;
   },
 
-  // Persist verified Razorpay payment & all safe payment metadata to database
+  // Update non-verified Razorpay lifecycle statuses safely (pending, failed, cancelled, refunded)
+  async updateRazorpayOrderStatus({ internalOrderId, razorpayOrderId, status, failureReason = '', paymentInfo = null, source = 'client' }) {
+    const allowedStatuses = ['pending_payment', 'pending', 'failed', 'cancelled', 'refunded'];
+    if (!allowedStatuses.includes(status)) return null;
+    const nowIso = new Date().toISOString();
+    const rzpPayId = paymentInfo?.id ? String(paymentInfo.id) : null;
+    const method = paymentInfo?.method ? String(paymentInfo.method).slice(0, 50) : null;
+    const cleanReason = failureReason ? String(failureReason).slice(0, 500) : null;
+
+    if (usePostgres) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const findRes = await client.query(
+          `SELECT * FROM orders WHERE ($1::text IS NOT NULL AND order_id = $1) OR ($2::text IS NOT NULL AND razorpay_order_id = $2) ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+          [internalOrderId || null, razorpayOrderId || null]
+        );
+        const current = findRes.rows[0];
+        if (!current) {
+          await client.query('ROLLBACK');
+          return null;
+        }
+        // Never downgrade a verified order except for an authoritative refund webhook
+        if (current.status === 'verified' && status !== 'refunded') {
+          await client.query('COMMIT');
+          return current;
+        }
+        // Cancelled only applies to unpaid pending_payment orders
+        if (status === 'cancelled' && current.status !== 'pending_payment') {
+          await client.query('COMMIT');
+          return current;
+        }
+
+        const updRes = await client.query(`
+          UPDATE orders
+          SET status = $1,
+              failure_reason = COALESCE($2, failure_reason),
+              razorpay_payment_id = COALESCE($3, razorpay_payment_id),
+              payment_method = COALESCE($4, payment_method),
+              updated_at = $5,
+              admin_notes = TRIM(COALESCE(admin_notes, '') || ' | ' || $6)
+          WHERE order_id = $7
+          RETURNING *
+        `, [
+          status, cleanReason, rzpPayId, method, nowIso,
+          `[${source}] status -> ${status}${cleanReason ? ` (${cleanReason})` : ''}`,
+          current.order_id
+        ]);
+        await client.query('COMMIT');
+        return updRes.rows[0] || current;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    loadLocalDbFromDisk();
+    const order = localDb.orders.find(o =>
+      (internalOrderId && o.order_id === internalOrderId) ||
+      (razorpayOrderId && o.razorpay_order_id === razorpayOrderId)
+    );
+    if (!order) return null;
+    if (order.status === 'verified' && status !== 'refunded') return order;
+    if (status === 'cancelled' && order.status !== 'pending_payment') return order;
+
+    order.status = status;
+    if (cleanReason) order.failure_reason = cleanReason;
+    if (rzpPayId && !order.razorpay_payment_id) order.razorpay_payment_id = rzpPayId;
+    if (method) order.payment_method = method;
+    order.updated_at = nowIso;
+    order.admin_notes = `${order.admin_notes ? order.admin_notes + ' | ' : ''}[${source}] status -> ${status}${cleanReason ? ` (${cleanReason})` : ''}`;
+    saveLocalDb();
+    return order;
+  },
+
+  // Persist verified Razorpay payment atomically with transaction + duplicate payment guard + idempotency
   async completeRazorpayPayment({ internalOrderId, razorpayOrderId, razorpayPaymentId, paymentInfo = {}, source = 'checkout' }) {
+    if (!razorpayPaymentId) {
+      throw new Error('razorpayPaymentId is required');
+    }
+
     const verifiedAt = new Date().toISOString();
     const rrn = paymentInfo.acquirer_data?.rrn || paymentInfo.acquirer_data?.upi_transaction_id || '';
     const txRef = rrn || razorpayPaymentId;
@@ -1612,29 +1861,70 @@ const db = {
     const notes = `Auto-verified via Razorpay (${source}). Payment ID: ${razorpayPaymentId}${rrn ? ` | UTR/RRN: ${rrn}` : ''} | Method: ${method}`;
 
     if (usePostgres) {
-      const res = await pool.query(`
-        UPDATE orders
-        SET status = 'verified',
-            verified_at = COALESCE(verified_at, $1),
-            razorpay_order_id = COALESCE(razorpay_order_id, $2),
-            razorpay_payment_id = $3,
-            transaction_ref = $4,
-            payment_gateway = 'razorpay',
-            payment_method = $5,
-            user_mobile = CASE WHEN ($6 != '' AND (user_mobile IS NULL OR user_mobile = '' OR user_mobile = '9999999999')) THEN $6 ELSE user_mobile END,
-            user_email = COALESCE(NULLIF($7, ''), user_email),
-            amount = COALESCE($8, amount),
-            payment_details = $9::jsonb,
-            admin_notes = $10
-        WHERE ($11::text IS NOT NULL AND order_id = $11)
-           OR ($2::text IS NOT NULL AND razorpay_order_id = $2)
-        RETURNING *
-      `, [
-        verifiedAt, razorpayOrderId || null, razorpayPaymentId, txRef,
-        method, cleanContact, cleanEmail, amountPaid,
-        JSON.stringify(safePaymentDetails), notes, internalOrderId || null
-      ]);
-      return res.rows[0] || null;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+
+        // Lock target order row
+        const findRes = await client.query(
+          `SELECT * FROM orders WHERE ($1::text IS NOT NULL AND order_id = $1) OR ($2::text IS NOT NULL AND razorpay_order_id = $2) ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+          [internalOrderId || null, razorpayOrderId || null]
+        );
+        const order = findRes.rows[0];
+        if (!order) {
+          await client.query('ROLLBACK');
+          return null;
+        }
+
+        // Duplicate payment guard: ensure razorpay_payment_id is not already claimed by a DIFFERENT order
+        const dupRes = await client.query(
+          `SELECT order_id FROM orders WHERE razorpay_payment_id = $1 AND order_id <> $2 LIMIT 1`,
+          [razorpayPaymentId, order.order_id]
+        );
+        if (dupRes.rows.length > 0) {
+          await client.query('ROLLBACK');
+          const err = new Error('यह भुगतान आईडी पहले ही किसी अन्य ऑर्डर के लिए उपयोग की जा चुकी है (Duplicate payment ID).');
+          err.code = 'DUPLICATE_PAYMENT';
+          throw err;
+        }
+
+        // Idempotent return if already verified with this exact payment ID
+        if (order.status === 'verified' && order.razorpay_payment_id === razorpayPaymentId) {
+          await client.query('COMMIT');
+          return { ...order, _idempotent: true };
+        }
+
+        const updRes = await client.query(`
+          UPDATE orders
+          SET status = 'verified',
+              verified_at = COALESCE(verified_at, $1),
+              updated_at = $1,
+              failure_reason = NULL,
+              razorpay_order_id = COALESCE(razorpay_order_id, $2),
+              razorpay_payment_id = $3,
+              transaction_ref = $4,
+              payment_gateway = 'razorpay',
+              payment_method = $5,
+              user_mobile = CASE WHEN ($6 != '' AND (user_mobile IS NULL OR user_mobile = '' OR user_mobile = '9999999999')) THEN $6 ELSE user_mobile END,
+              user_email = COALESCE(NULLIF($7, ''), user_email),
+              amount = COALESCE($8, amount),
+              payment_details = $9::jsonb,
+              admin_notes = $10
+          WHERE order_id = $11
+          RETURNING *
+        `, [
+          verifiedAt, razorpayOrderId || null, razorpayPaymentId, txRef,
+          method, cleanContact, cleanEmail, amountPaid,
+          JSON.stringify(safePaymentDetails), notes, order.order_id
+        ]);
+        await client.query('COMMIT');
+        return updRes.rows[0] || null;
+      } catch (err) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        throw err;
+      } finally {
+        client.release();
+      }
     }
 
     loadLocalDbFromDisk();
@@ -1644,8 +1934,26 @@ const db = {
     );
     if (!order) return null;
 
+    // Duplicate payment guard
+    const duplicateOrder = localDb.orders.find(o =>
+      o.razorpay_payment_id === razorpayPaymentId &&
+      o.order_id !== order.order_id
+    );
+    if (duplicateOrder) {
+      const err = new Error('यह भुगतान आईडी पहले ही किसी अन्य ऑर्डर के लिए उपयोग की जा चुकी है (Duplicate payment ID).');
+      err.code = 'DUPLICATE_PAYMENT';
+      throw err;
+    }
+
+    // Idempotency
+    if (order.status === 'verified' && order.razorpay_payment_id === razorpayPaymentId) {
+      return { ...order, _idempotent: true };
+    }
+
     order.status = 'verified';
     order.verified_at = order.verified_at || verifiedAt;
+    order.updated_at = verifiedAt;
+    order.failure_reason = null;
     order.razorpay_order_id = order.razorpay_order_id || razorpayOrderId;
     order.razorpay_payment_id = razorpayPaymentId;
     order.transaction_ref = txRef;
