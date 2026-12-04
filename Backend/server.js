@@ -26,11 +26,13 @@ const crypto = require('crypto');
 // Razorpay Integration (Auto-Verify GPay / PhonePe / UPI Payments)
 let razorpayInstance = null;
 function getRazorpay() {
-  if (!razorpayInstance && process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET) {
+  const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+  const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+  if (!razorpayInstance && keyId && keySecret && !keyId.includes('XXXX') && !keySecret.includes('XXXX')) {
     const Razorpay = require('razorpay');
     razorpayInstance = new Razorpay({
-      key_id: process.env.RAZORPAY_KEY_ID,
-      key_secret: process.env.RAZORPAY_KEY_SECRET
+      key_id: keyId,
+      key_secret: keySecret
     });
   }
   return razorpayInstance;
@@ -508,7 +510,11 @@ app.post('/api/payments/razorpay-create', propertyUnlockIpLimiter, async (req, r
   try {
     const rzp = getRazorpay();
     if (!rzp) {
-      return res.status(503).json({ success: false, error: 'Razorpay not configured. Please add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET to .env' });
+      return res.status(503).json({
+        success: false,
+        code: 'PAYMENT_GATEWAY_MAINTENANCE',
+        error: 'ऑनलाइन पेमेंट सेवा अभी अस्थायी रूप से उपलब्ध नहीं है। कृपया थोड़ी देर बाद पुनः प्रयास करें।'
+      });
     }
     const { propertyId, userMobile } = req.body;
     if (!propertyId) return res.status(400).json({ success: false, error: 'propertyId is required' });
@@ -571,7 +577,13 @@ app.post('/api/payments/razorpay-verify', async (req, res) => {
   const ip = req.ip || req.connection.remoteAddress || 'unknown';
   try {
     const rzp = getRazorpay();
-    if (!rzp) return res.status(503).json({ success: false, error: 'Razorpay not configured' });
+    if (!rzp) {
+      return res.status(503).json({
+        success: false,
+        code: 'PAYMENT_GATEWAY_MAINTENANCE',
+        error: 'ऑनलाइन पेमेंट सत्यापन सेवा अभी उपलब्ध नहीं है। कृपया थोड़ी देर बाद पुनः प्रयास करें।'
+      });
+    }
 
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature, internal_order_id, internal_order_token } = req.body;
 
