@@ -272,8 +272,8 @@ app.get('/api/settings', async (req, res) => {
   }
 });
 
-// 2. Get Districts (Protected, Cached 10 min)
-app.get('/api/districts', requirePortalAuth, async (req, res) => {
+// 2. Get Districts (Public, Cached 10 min)
+app.get('/api/districts', async (req, res) => {
   try {
     const cached = getCached('districts:all', 600);
     if (cached) {
@@ -288,8 +288,8 @@ app.get('/api/districts', requirePortalAuth, async (req, res) => {
   }
 });
 
-// 2.1 Get Full Available States, Districts and Villages Coverage (Protected)
-app.get('/api/coverage', requirePortalAuth, async (req, res) => {
+// 2.1 Get Full Available States, Districts and Villages Coverage (Public)
+app.get('/api/coverage', async (req, res) => {
   try {
     const coverageData = await db.getAvailableCoverage();
     res.json({ success: true, ...coverageData });
@@ -298,8 +298,8 @@ app.get('/api/coverage', requirePortalAuth, async (req, res) => {
   }
 });
 
-// 2.2 Get Tehsils by District (Protected)
-app.get('/api/tehsils', requirePortalAuth, async (req, res) => {
+// 2.2 Get Tehsils by District (Public)
+app.get('/api/tehsils', async (req, res) => {
   try {
     const { district } = req.query;
     if (!district || typeof district !== 'string') {
@@ -312,8 +312,8 @@ app.get('/api/tehsils', requirePortalAuth, async (req, res) => {
   }
 });
 
-// 3. Get Villages by District & Tehsil (Protected, Real-Time Sub-millisecond)
-app.get('/api/villages', requirePortalAuth, async (req, res) => {
+// 3. Get Villages by District & Tehsil (Public, Real-Time Sub-millisecond)
+app.get('/api/villages', async (req, res) => {
   try {
     const { district, tehsil = '' } = req.query;
     if (!district || typeof district !== 'string') {
@@ -326,8 +326,8 @@ app.get('/api/villages', requirePortalAuth, async (req, res) => {
   }
 });
 
-// 4. List Villagers and Properties (Protected, Sub-millisecond indexed search)
-app.get('/api/properties', requirePortalAuth, propertySearchLimiter, async (req, res) => {
+// 4. List Villagers and Properties (Public, Rate-Limited, Sub-millisecond indexed search)
+app.get('/api/properties', propertySearchLimiter, async (req, res) => {
   try {
     const { district, villageCode, village_code, search = '', page = 1, limit = 50 } = req.query;
     let vCode = String(villageCode || village_code || '').trim();
@@ -380,8 +380,8 @@ app.get('/api/properties', requirePortalAuth, propertySearchLimiter, async (req,
   }
 });
 
-// 5. Create Payment Order (Rate-Limited by IP and Mobile, Protected)
-app.post('/api/orders/create', requirePortalAuth, propertyUnlockIpLimiter, propertyUnlockMobileLimiter, async (req, res) => {
+// 5. Create Payment Order (Rate-Limited by IP and Mobile)
+app.post('/api/orders/create', propertyUnlockIpLimiter, propertyUnlockMobileLimiter, async (req, res) => {
   try {
     const { propertyId, userMobile, existingOrderId, existingOrderToken } = req.body;
     if (!propertyId) {
@@ -479,7 +479,7 @@ app.post('/api/orders/submit-utr', orderUtrLimiter, async (req, res) => {
 // ─── RAZORPAY AUTO-VERIFY ROUTES ───────────────────────────────────────────
 
 // 7a. Create Razorpay Order (returns Razorpay order_id for checkout)
-app.post('/api/payments/razorpay-create', requirePortalAuth, propertyUnlockIpLimiter, async (req, res) => {
+app.post('/api/payments/razorpay-create', propertyUnlockIpLimiter, async (req, res) => {
   try {
     const rzp = getRazorpay();
     if (!rzp) {
@@ -534,7 +534,7 @@ app.post('/api/payments/razorpay-create', requirePortalAuth, propertyUnlockIpLim
 });
 
 // 7b. Verify Razorpay Payment (called from frontend after successful payment)
-app.post('/api/payments/razorpay-verify', requirePortalAuth, async (req, res) => {
+app.post('/api/payments/razorpay-verify', async (req, res) => {
   try {
     const rzp = getRazorpay();
     if (!rzp) return res.status(503).json({ success: false, error: 'Razorpay not configured' });
@@ -637,8 +637,8 @@ app.get(['/api/orders/status', '/api/orders/track'], orderStatusLimiter, async (
   }
 });
 
-// 8. Request Missing Village Data (Rate-Limited by IP and Mobile with Min/Max Validation, Protected)
-app.post('/api/data-request', requirePortalAuth, villageRequestIpLimiter, villageRequestMobileLimiter, async (req, res) => {
+// 8. Request Missing Village Data (Rate-Limited by IP and Mobile with Min/Max Validation)
+app.post('/api/data-request', villageRequestIpLimiter, villageRequestMobileLimiter, async (req, res) => {
   try {
     const { stateName, districtName, tehsilName, villageName, villageCode, userName, userMobile, notes } = req.body;
     
