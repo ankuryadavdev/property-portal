@@ -327,9 +327,28 @@ app.get('/api/villages', async (req, res) => {
 });
 
 // 4. List Villagers and Properties (Public, Rate-Limited, Sub-millisecond indexed search)
+function maskPublicPropertyId(pid) {
+  const raw = String(pid || '').trim();
+  if (!raw || raw === '--') return '--';
+  if (raw.length <= 7) return '*'.repeat(raw.length);
+  return '**' + raw.slice(2, raw.length - 5) + '*****';
+}
+
+function maskPropertyListRecords(records = []) {
+  return records.map(r => {
+    const masked = maskPublicPropertyId(r.property_card_id || r.masked_property_card_id);
+    return {
+      ...r,
+      property_card_id: masked,
+      masked_property_card_id: masked
+    };
+  });
+}
+
 app.get('/api/properties', propertySearchLimiter, async (req, res) => {
   try {
-    const { district, villageCode, village_code, search = '', page = 1, limit = 50 } = req.query;
+    const { district, villageCode, village_code, search = '', page = 1, limit = 50, masked } = req.query;
+    const shouldMaskIds = masked === '1' || masked === 'true';
     let vCode = String(villageCode || village_code || '').trim();
     let safeDistrict = String(district || '').trim();
     const safeSearch = String(search || '').trim().slice(0, 100);
@@ -361,6 +380,9 @@ app.get('/api/properties', propertySearchLimiter, async (req, res) => {
         safePage,
         safeLimit
       );
+      if (shouldMaskIds && Array.isArray(result.records)) {
+        result.records = maskPropertyListRecords(result.records);
+      }
       return res.json({ success: true, ...result });
     }
 
@@ -370,6 +392,9 @@ app.get('/api/properties', propertySearchLimiter, async (req, res) => {
         safePage,
         safeLimit
       );
+      if (shouldMaskIds && Array.isArray(result.records)) {
+        result.records = maskPropertyListRecords(result.records);
+      }
       return res.json({ success: true, isGlobalSearch: true, ...result });
     }
 
