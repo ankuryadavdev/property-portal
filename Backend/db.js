@@ -430,8 +430,21 @@ async function initDB() {
         status VARCHAR(30) DEFAULT 'pending',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         verified_at TIMESTAMP,
-        admin_notes TEXT
+        admin_notes TEXT,
+        razorpay_order_id VARCHAR(100),
+        razorpay_payment_id VARCHAR(100),
+        payment_gateway VARCHAR(50),
+        payment_method VARCHAR(50),
+        user_email VARCHAR(150),
+        payment_details JSONB
       );
+
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS razorpay_order_id VARCHAR(100);
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS razorpay_payment_id VARCHAR(100);
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_gateway VARCHAR(50);
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_method VARCHAR(50);
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS user_email VARCHAR(150);
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_details JSONB;
 
       CREATE TABLE IF NOT EXISTS missing_data_requests (
         id SERIAL PRIMARY KEY,
@@ -1371,7 +1384,7 @@ const db = {
         const params = [];
         if (cleanUtr) {
           params.push(cleanUtr);
-          q += ` AND LOWER(TRIM(transaction_ref)) = $${params.length}`;
+          q += ` AND (LOWER(TRIM(transaction_ref)) = $${params.length} OR LOWER(TRIM(razorpay_payment_id)) = $${params.length})`;
         }
         if (cleanMobile) {
           params.push(cleanMobile);
@@ -1394,7 +1407,9 @@ const db = {
         order = localDb.orders.slice().reverse().find(o => {
           let match = true;
           if (cleanUtr) {
-            match = match && (o.transaction_ref && String(o.transaction_ref).trim().toLowerCase() === cleanUtr);
+            const refMatch = o.transaction_ref && String(o.transaction_ref).trim().toLowerCase() === cleanUtr;
+            const rzpMatch = o.razorpay_payment_id && String(o.razorpay_payment_id).trim().toLowerCase() === cleanUtr;
+            match = match && (refMatch || rzpMatch);
           }
           if (cleanMobile) {
             match = match && (o.user_mobile === cleanMobile);
@@ -1502,20 +1517,149 @@ const db = {
     return order;
   },
 
-  // Store Razorpay order ID against our internal order
+  // Store Razorpay order ID and persist draft order immediately so verify/webhook always finds it
   async setOrderRazorpayId(internalOrderId, razorpayOrderId) {
+    const draft = indexes.pendingDraftOrders ? indexes.pendingDraftOrders.get(internalOrderId) : null;
+
     if (usePostgres) {
-      await pool.query(
-        'UPDATE orders SET razorpay_order_id = $1 WHERE order_id = $2',
-        [razorpayOrderId, internalOrderId]
-      );
+      const existing = await pool.query('SELECT order_id FROM orders WHERE order_id = $1 LIMIT 1', [internalOrderId]);
+      if (existing.rows.length > 0) {
+        await pool.query(
+          `UPDATE orders SET razorpay_order_id = $1, payment_gateway = 'razorpay' WHERE order_id = $2`,
+          [razorpayOrderId, internalOrderId]
+        );
+        return;
+      }
+      if (draft) {
+        await pool.query(`
+          INSERT INTO orders (
+            order_id, order_token, property_id, property_card_id, owner_name, father_name,
+            village_code, village_name, district_name, user_mobile, amount, upi_id,
+            status, razorpay_order_id, payment_gateway
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending_payment', $13, 'razorpay')
+          ON CONFLICT (order_id) DO UPDATE SET razorpay_order_id = EXCLUDED.razorpay_order_id
+        `, [
+          draft.order_id, draft.order_token, draft.property_id || 0, draft.property_card_id || '',
+          draft.owner_name || '', draft.father_name || '', draft.village_code || '',
+          draft.village_name || '', draft.district_name || '', draft.user_mobile || '9999999999',
+          draft.amount || 80.00, draft.upi_id || '', razorpayOrderId
+        ]);
+      }
       return;
     }
-    const order = localDb.orders.find(o => o.order_id === internalOrderId);
-    if (order) {
+
+    loadLocalDbFromDisk();
+    let order = localDb.orders.find(o => o.order_id === internalOrderId);
+    if (!order && draft) {
+      order = {
+        id: localDb.orders.length + 1,
+        ...draft,
+        status: 'pending_payment',
+        payment_gateway: 'razorpay',
+        razorpay_order_id: razorpayOrderId
+      };
+      localDb.orders.push(order);
+    } else if (order) {
       order.razorpay_order_id = razorpayOrderId;
-      saveLocalDb();
+      order.payment_gateway = 'razorpay';
     }
+    if (order) saveLocalDb();
+  },
+
+  // Fetch raw order by internal order_id or razorpay_order_id (for Razorpay verification)
+  async getOrderForVerification(internalOrderId, razorpayOrderId) {
+    if (usePostgres) {
+      const res = await pool.query(
+        `SELECT * FROM orders WHERE ($1::text IS NOT NULL AND order_id = $1) OR ($2::text IS NOT NULL AND razorpay_order_id = $2) ORDER BY id DESC LIMIT 1`,
+        [internalOrderId || null, razorpayOrderId || null]
+      );
+      return res.rows[0] || null;
+    }
+    loadLocalDbFromDisk();
+    return localDb.orders.find(o =>
+      (internalOrderId && o.order_id === internalOrderId) ||
+      (razorpayOrderId && o.razorpay_order_id === razorpayOrderId)
+    ) || null;
+  },
+
+  // Persist verified Razorpay payment & all safe payment metadata to database
+  async completeRazorpayPayment({ internalOrderId, razorpayOrderId, razorpayPaymentId, paymentInfo = {}, source = 'checkout' }) {
+    const verifiedAt = new Date().toISOString();
+    const rrn = paymentInfo.acquirer_data?.rrn || paymentInfo.acquirer_data?.upi_transaction_id || '';
+    const txRef = rrn || razorpayPaymentId;
+    const cleanContact = paymentInfo.contact ? String(paymentInfo.contact).replace(/\D/g, '').slice(-10) : '';
+    const cleanEmail = paymentInfo.email ? String(paymentInfo.email).trim().slice(0, 150) : '';
+    const method = paymentInfo.method ? String(paymentInfo.method).slice(0, 50) : 'razorpay';
+    const amountPaid = paymentInfo.amount ? Number(paymentInfo.amount) / 100 : null;
+    const safePaymentDetails = {
+      gateway: 'razorpay',
+      source,
+      razorpay_order_id: razorpayOrderId,
+      razorpay_payment_id: razorpayPaymentId,
+      method,
+      vpa: paymentInfo.vpa || null,
+      rrn: rrn || null,
+      bank: paymentInfo.bank || null,
+      wallet: paymentInfo.wallet || null,
+      card_last4: paymentInfo.card?.last4 || null,
+      card_network: paymentInfo.card?.network || null,
+      currency: paymentInfo.currency || 'INR',
+      amount_paid: amountPaid,
+      contact: cleanContact || null,
+      email: cleanEmail || null,
+      verified_at: verifiedAt
+    };
+    const notes = `Auto-verified via Razorpay (${source}). Payment ID: ${razorpayPaymentId}${rrn ? ` | UTR/RRN: ${rrn}` : ''} | Method: ${method}`;
+
+    if (usePostgres) {
+      const res = await pool.query(`
+        UPDATE orders
+        SET status = 'verified',
+            verified_at = COALESCE(verified_at, $1),
+            razorpay_order_id = COALESCE(razorpay_order_id, $2),
+            razorpay_payment_id = $3,
+            transaction_ref = $4,
+            payment_gateway = 'razorpay',
+            payment_method = $5,
+            user_mobile = CASE WHEN ($6 != '' AND (user_mobile IS NULL OR user_mobile = '' OR user_mobile = '9999999999')) THEN $6 ELSE user_mobile END,
+            user_email = COALESCE(NULLIF($7, ''), user_email),
+            amount = COALESCE($8, amount),
+            payment_details = $9::jsonb,
+            admin_notes = $10
+        WHERE ($11::text IS NOT NULL AND order_id = $11)
+           OR ($2::text IS NOT NULL AND razorpay_order_id = $2)
+        RETURNING *
+      `, [
+        verifiedAt, razorpayOrderId || null, razorpayPaymentId, txRef,
+        method, cleanContact, cleanEmail, amountPaid,
+        JSON.stringify(safePaymentDetails), notes, internalOrderId || null
+      ]);
+      return res.rows[0] || null;
+    }
+
+    loadLocalDbFromDisk();
+    const order = localDb.orders.find(o =>
+      (internalOrderId && o.order_id === internalOrderId) ||
+      (razorpayOrderId && o.razorpay_order_id === razorpayOrderId)
+    );
+    if (!order) return null;
+
+    order.status = 'verified';
+    order.verified_at = order.verified_at || verifiedAt;
+    order.razorpay_order_id = order.razorpay_order_id || razorpayOrderId;
+    order.razorpay_payment_id = razorpayPaymentId;
+    order.transaction_ref = txRef;
+    order.payment_gateway = 'razorpay';
+    order.payment_method = method;
+    if (cleanContact && (!order.user_mobile || order.user_mobile === '9999999999')) {
+      order.user_mobile = cleanContact;
+    }
+    if (cleanEmail) order.user_email = cleanEmail;
+    if (amountPaid !== null && !isNaN(amountPaid)) order.amount = amountPaid;
+    order.payment_details = safePaymentDetails;
+    order.admin_notes = notes;
+    saveLocalDb();
+    return order;
   },
 
   async createMissingDataRequest(data) {

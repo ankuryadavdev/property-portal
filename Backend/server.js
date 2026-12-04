@@ -58,11 +58,11 @@ app.use(cors({
   credentials: true
 }));
 
+// Raw body MUST be registered BEFORE express.json() for Razorpay webhook HMAC verification
+app.use('/api/payments/razorpay-webhook', express.raw({ type: 'application/json' }));
+
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true, limit: '5mb' }));
-
-// Raw body needed for Razorpay webhook signature verification
-app.use('/api/payments/razorpay-webhook', express.raw({ type: 'application/json' }));
 
 // High-Performance In-Memory Route Cache for 1000+ Users/Min Throughput
 const routeCache = new Map();
@@ -533,8 +533,17 @@ app.post('/api/payments/razorpay-create', propertyUnlockIpLimiter, async (req, r
   }
 });
 
+function timingSafeHexEqual(hexA, hexB) {
+  if (!hexA || !hexB || typeof hexA !== 'string' || typeof hexB !== 'string') return false;
+  const bufA = Buffer.from(hexA, 'utf8');
+  const bufB = Buffer.from(hexB, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 // 7b. Verify Razorpay Payment (called from frontend after successful payment)
 app.post('/api/payments/razorpay-verify', async (req, res) => {
+  const ip = req.ip || req.connection.remoteAddress || 'unknown';
   try {
     const rzp = getRazorpay();
     if (!rzp) return res.status(503).json({ success: false, error: 'Razorpay not configured' });
@@ -545,24 +554,62 @@ app.post('/api/payments/razorpay-verify', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Missing payment verification fields' });
     }
 
-    // Verify HMAC signature
+    // 1. Constant-time HMAC-SHA256 signature verification using server-side secret
     const expectedSig = crypto
       .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
       .update(`${razorpay_order_id}|${razorpay_payment_id}`)
       .digest('hex');
 
-    if (expectedSig !== razorpay_signature) {
+    if (!timingSafeHexEqual(expectedSig, String(razorpay_signature))) {
+      await db.logSecurityEvent('razorpay_signature_mismatch', ip, { razorpay_order_id, razorpay_payment_id }, 'blocked');
       return res.status(400).json({ success: false, error: 'Payment signature mismatch. Verification failed.' });
     }
 
-    // Auto-approve the internal order
-    const approved = await db.verifyOrderAdmin(internal_order_id, 'verified', `Auto-verified via Razorpay. Payment ID: ${razorpay_payment_id}`);
-    if (!approved) {
+    // 2. Verify matching internal order exists and owns this razorpay_order_id
+    const targetOrder = await db.getOrderForVerification(internal_order_id, razorpay_order_id);
+    if (!targetOrder) {
       return res.status(404).json({ success: false, error: 'Internal order not found' });
     }
+    if (targetOrder.razorpay_order_id && targetOrder.razorpay_order_id !== razorpay_order_id) {
+      await db.logSecurityEvent('razorpay_order_mismatch', ip, { internal_order_id, razorpay_order_id }, 'blocked');
+      return res.status(400).json({ success: false, error: 'Order ID mismatch. Verification failed.' });
+    }
+
+    // 3. Fetch authoritative payment details directly from Razorpay API
+    const paymentInfo = await rzp.payments.fetch(razorpay_payment_id);
+    if (!paymentInfo || paymentInfo.order_id !== razorpay_order_id) {
+      return res.status(400).json({ success: false, error: 'Razorpay payment does not match order.' });
+    }
+    if (paymentInfo.status !== 'captured' && paymentInfo.status !== 'authorized') {
+      return res.status(400).json({ success: false, error: `Payment not completed (status: ${paymentInfo.status})` });
+    }
+    const expectedPaise = Math.round((Number(targetOrder.amount) || 80) * 100);
+    if (Number(paymentInfo.amount) < expectedPaise) {
+      return res.status(400).json({ success: false, error: 'Paid amount is less than required fee.' });
+    }
+
+    // 4. Persist full payment details & mark order verified
+    const approved = await db.completeRazorpayPayment({
+      internalOrderId: targetOrder.order_id,
+      razorpayOrderId: razorpay_order_id,
+      razorpayPaymentId: razorpay_payment_id,
+      paymentInfo,
+      source: 'checkout'
+    });
+
+    if (!approved) {
+      return res.status(500).json({ success: false, error: 'Failed to save payment record' });
+    }
+
+    await db.logSecurityEvent('razorpay_payment_verified', ip, {
+      order_id: approved.order_id,
+      razorpay_payment_id,
+      method: paymentInfo.method,
+      amount: Number(paymentInfo.amount) / 100
+    }, 'success');
 
     // Return full order with property details revealed
-    const orderData = await db.getOrderForUser(internal_order_id, internal_order_token);
+    const orderData = await db.getOrderForUser(approved.order_id, internal_order_token || approved.order_token);
     res.json({
       success: true,
       message: 'Payment verified! Property ID unlocked.',
@@ -576,26 +623,44 @@ app.post('/api/payments/razorpay-verify', async (req, res) => {
 
 // 7c. Razorpay Webhook (auto-verify even if user closes browser mid-payment)
 app.post('/api/payments/razorpay-webhook', async (req, res) => {
+  const ip = req.ip || req.connection.remoteAddress || 'unknown';
   try {
     const signature = req.headers['x-razorpay-signature'];
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
 
-    if (webhookSecret) {
-      const expectedSig = crypto
-        .createHmac('sha256', webhookSecret)
-        .update(req.body)
-        .digest('hex');
-      if (expectedSig !== signature) {
-        return res.status(400).json({ error: 'Invalid webhook signature' });
-      }
+    if (!webhookSecret) {
+      console.error('[Razorpay Webhook] RAZORPAY_WEBHOOK_SECRET is not configured');
+      return res.status(503).json({ error: 'Webhook secret not configured on server' });
     }
 
-    const event = JSON.parse(req.body.toString());
-    if (event.event === 'payment.captured') {
-      const payment = event.payload.payment.entity;
-      const internalOrderId = payment.notes?.internal_order_id || payment.receipt;
-      if (internalOrderId) {
-        await db.verifyOrderAdmin(internalOrderId, 'verified', `Webhook auto-verified. Razorpay Payment ID: ${payment.id}`);
+    const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body || {}));
+    const expectedSig = crypto
+      .createHmac('sha256', webhookSecret)
+      .update(rawBody)
+      .digest('hex');
+
+    if (!timingSafeHexEqual(expectedSig, String(signature || ''))) {
+      await db.logSecurityEvent('razorpay_webhook_invalid_sig', ip, {}, 'blocked');
+      return res.status(400).json({ error: 'Invalid webhook signature' });
+    }
+
+    const event = JSON.parse(rawBody.toString('utf8'));
+    if (event.event === 'payment.captured' || event.event === 'order.paid') {
+      const payment = event.payload?.payment?.entity;
+      if (payment) {
+        const internalOrderId = payment.notes?.internal_order_id || null;
+        await db.completeRazorpayPayment({
+          internalOrderId,
+          razorpayOrderId: payment.order_id,
+          razorpayPaymentId: payment.id,
+          paymentInfo: payment,
+          source: 'webhook'
+        });
+        await db.logSecurityEvent('razorpay_webhook_captured', ip, {
+          internalOrderId,
+          razorpay_order_id: payment.order_id,
+          razorpay_payment_id: payment.id
+        }, 'success');
       }
     }
     res.json({ status: 'ok' });
