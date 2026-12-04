@@ -494118,7 +494118,7 @@
   "settings": {
     "upi_id": "paytmqr28100505010113f38012u8a6@paytm",
     "merchant_name": "Gram Panchayat Property Portal",
-    "price": 99,
+    "price": 299,
     "admin_pin": "890084",
     "auto_verify_demo": false,
     "require_portal_auth": true
