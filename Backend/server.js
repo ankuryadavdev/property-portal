@@ -29,11 +29,16 @@ function getRazorpay() {
   const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
   const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
   if (!razorpayInstance && keyId && keySecret && !keyId.includes('XXXX') && !keySecret.includes('XXXX')) {
-    const Razorpay = require('razorpay');
-    razorpayInstance = new Razorpay({
-      key_id: keyId,
-      key_secret: keySecret
-    });
+    try {
+      const Razorpay = require('razorpay');
+      razorpayInstance = new Razorpay({
+        key_id: keyId,
+        key_secret: keySecret
+      });
+    } catch (err) {
+      console.error('[Razorpay Init Error]', err.message);
+      return null;
+    }
   }
   return razorpayInstance;
 }
@@ -560,7 +565,10 @@ app.post('/api/payments/razorpay-create', propertyUnlockIpLimiter, async (req, r
     });
   } catch (err) {
     console.error('[Razorpay Create]', err);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({
+      success: false,
+      error: 'ऑनलाइन पेमेंट शुरू करने में तकनीकी समस्या आई। कृपया थोड़ी देर बाद पुनः प्रयास करें।'
+    });
   }
 });
 
@@ -654,7 +662,10 @@ app.post('/api/payments/razorpay-verify', async (req, res) => {
     });
   } catch (err) {
     console.error('[Razorpay Verify]', err);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({
+      success: false,
+      error: 'पेमेंट सत्यापन में तकनीकी समस्या आई। कृपया ऑर्डर ट्रैक करें या सहायता से संपर्क करें।'
+    });
   }
 });
 
