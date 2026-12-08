@@ -71,8 +71,23 @@ function setCached(key, data, ttlSeconds = 60) {
   });
 }
 
-// Serve Frontend static assets from ../Frontend
+// Serve PostgreSQL-persisted QR code image before static middleware (survives Render restarts)
 const frontendPath = path.join(__dirname, '..', 'Frontend');
+app.get('/images/payment_qr.png', async (req, res, next) => {
+  try {
+    const dbQr = await db.getPaymentQrImage();
+    if (dbQr && dbQr.buffer && dbQr.buffer.length > 0) {
+      res.setHeader('Content-Type', dbQr.mimeType || 'image/png');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+      return res.send(dbQr.buffer);
+    }
+  } catch (err) {
+    console.error('Error serving DB payment_qr:', err.message);
+  }
+  return next();
+});
+
+// Serve Frontend static assets from ../Frontend
 app.use(express.static(frontendPath, {
   dotfiles: 'ignore',
   etag: true,
@@ -412,7 +427,8 @@ app.post('/api/orders/create', propertyUnlockIpLimiter, propertyUnlockMobileLimi
       existingOrderToken: existingOrderToken ? String(existingOrderToken).trim() : null
     });
 
-    const upiUri = `upi://pay?pa=${encodeURIComponent(settings.upi_id)}&pn=${encodeURIComponent(settings.merchant_name)}&am=${(settings.price || 80).toFixed(2)}&tr=${order.order_id}&cu=INR&tn=${encodeURIComponent('Gharauni Property ID Unlock ' + order.order_id)}`;
+    const cleanMerchantName = String(settings.merchant_name || 'Property Portal').trim();
+    const upiUri = `upi://pay?pa=${encodeURIComponent(settings.upi_id)}&pn=${encodeURIComponent(cleanMerchantName)}&am=${(Number(settings.price) || 80).toFixed(2)}&cu=INR&tn=${encodeURIComponent('Property ID ' + order.order_id)}`;
 
     res.json({
       success: true,
@@ -1482,6 +1498,7 @@ app.post('/api/admin/settings', requireAdminAuth, async (req, res) => {
     if (notify_email !== undefined) updateData.notify_email = String(notify_email).trim();
 
     const updated = await db.updateSettings(updateData);
+    routeCache.delete('settings:public');
     await db.logSecurityEvent('settings_updated', ip, { admin: req.admin?.username }, 'success');
     res.json({ success: true, settings: updated });
   } catch (err) {
@@ -1489,24 +1506,11 @@ app.post('/api/admin/settings', requireAdminAuth, async (req, res) => {
   }
 });
 
-// Multer Storage for QR Code Image Uploads
+// Multer Storage for QR Code Image Uploads (Memory -> PostgreSQL + disk fallback)
 const multer = require('multer');
 
-const qrStorage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    const imgDir = path.join(frontendPath, 'images');
-    if (!fs.existsSync(imgDir)) {
-      fs.mkdirSync(imgDir, { recursive: true });
-    }
-    cb(null, imgDir);
-  },
-  filename: function (req, file, cb) {
-    cb(null, 'payment_qr.png');
-  }
-});
-
 const uploadQr = multer({
-  storage: qrStorage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 }, // 5MB max
   fileFilter: function (req, file, cb) {
     const allowedMimes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'];
@@ -1526,16 +1530,30 @@ app.post('/api/admin/upload-qr', requireAdminAuth, (req, res) => {
     }
 
     try {
-      if (!req.file) {
+      if (!req.file || !req.file.buffer) {
         return res.status(400).json({ success: false, error: 'कृपया एक वैध QR छवि चुनें।' });
       }
 
+      const mimeType = req.file.mimetype || 'image/png';
+      const dataUrl = `data:${mimeType};base64,${req.file.buffer.toString('base64')}`;
       const qrTimestamp = Date.now();
-      await db.updateSettings({ qr_updated_at: qrTimestamp });
+
+      await db.updateSettings({
+        qr_updated_at: qrTimestamp,
+        qr_image_data: dataUrl
+      });
+      routeCache.delete('settings:public');
+
+      // Also write to disk copy if directory is writable
+      try {
+        const imgDir = path.join(frontendPath, 'images');
+        if (!fs.existsSync(imgDir)) fs.mkdirSync(imgDir, { recursive: true });
+        fs.writeFileSync(path.join(imgDir, 'payment_qr.png'), req.file.buffer);
+      } catch (_) {}
 
       res.json({
         success: true,
-        message: 'QR Code image uploaded and activated successfully!',
+        message: 'QR Code image uploaded and persisted permanently!',
         qr_url: `/images/payment_qr.png?v=${qrTimestamp}`
       });
     } catch (dbErr) {

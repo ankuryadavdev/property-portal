@@ -743,7 +743,8 @@ const db = {
         upi_id: settingsData.upi_id,
         merchant_name: settingsData.merchant_name,
         price: settingsData.price || 80.00,
-        require_portal_auth: settingsData.require_portal_auth !== false
+        require_portal_auth: settingsData.require_portal_auth !== false,
+        qr_updated_at: settingsData.qr_updated_at ? Number(settingsData.qr_updated_at) : null
       };
     }
 
@@ -754,6 +755,7 @@ const db = {
       price: settingsData.price || 80.00,
       auto_verify_demo: Boolean(settingsData.auto_verify_demo),
       require_portal_auth: settingsData.require_portal_auth !== false,
+      qr_updated_at: settingsData.qr_updated_at ? Number(settingsData.qr_updated_at) : null,
       admin_pin: settingsData.admin_pin || '890084',
       smtp_host: settingsData.smtp_host || '',
       smtp_port: settingsData.smtp_port || '587',
@@ -762,6 +764,27 @@ const db = {
       notify_email: settingsData.notify_email || '',
       admin_username: localDb.admin?.username || 'admin',
       admin_last_updated: localDb.admin?.updated_at || null
+    };
+  },
+
+  async getPaymentQrImage() {
+    let rawDataUrl = localDb.settings?.qr_image_data || '';
+    if (usePostgres) {
+      try {
+        const res = await pool.query(`SELECT value FROM settings WHERE key = 'qr_image_data' LIMIT 1`);
+        if (res.rows[0]?.value) {
+          rawDataUrl = res.rows[0].value;
+        }
+      } catch (err) {
+        console.error('Error reading qr_image_data from Postgres:', err.message);
+      }
+    }
+    if (!rawDataUrl || !rawDataUrl.startsWith('data:')) return null;
+    const match = /^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/.exec(rawDataUrl);
+    if (!match) return null;
+    return {
+      mimeType: match[1],
+      buffer: Buffer.from(match[2], 'base64')
     };
   },
 
