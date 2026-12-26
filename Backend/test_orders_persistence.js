@@ -67,14 +67,39 @@ class MockPool {
         amount,
         upi_id,
         transaction_ref: params[12] || null,
-        status: 'pending',
-        created_at: new Date().toISOString(),
+        status: params[13] || 'pending',
+        created_at: params[14] || new Date().toISOString(),
         updated_at: new Date().toISOString(),
-        verified_at: null,
-        admin_notes: ''
+        verified_at: params[15] || null,
+        admin_notes: params[16] || ''
       };
       pgState.orders.push(row);
       return { rows: [row] };
+    }
+    if (/SELECT order_id FROM orders WHERE order_id = \$1/i.test(q)) {
+      const [oid] = params;
+      const hit = pgState.orders.find(o => o.order_id === oid);
+      return { rows: hit ? [{ order_id: hit.order_id }] : [] };
+    }
+    if (/UPDATE orders SET[\s\n]*property_id =/i.test(q)) {
+      const [oid, pid, pcid, owner, father, vcode, vname, dname, mob, amt, ref, status, verAt, notes] = params;
+      const row = pgState.orders.find(o => o.order_id === oid);
+      if (row) {
+        if (pid && pid !== '0') row.property_id = pid;
+        if (pcid) row.property_card_id = pcid;
+        if (owner) row.owner_name = owner;
+        if (father) row.father_name = father;
+        if (vcode) row.village_code = vcode;
+        if (vname) row.village_name = vname;
+        if (dname) row.district_name = dname;
+        if (mob && mob !== '9999999999') row.user_mobile = mob;
+        row.amount = amt;
+        if (ref) row.transaction_ref = ref;
+        row.status = status;
+        if (verAt) row.verified_at = verAt;
+        if (notes) row.admin_notes = notes;
+      }
+      return { rows: row ? [row] : [] };
     }
     if (/SELECT order_id FROM orders WHERE LOWER\(TRIM\(transaction_ref\)\)/i.test(q)) {
       const [lowerRef, orderId, orderToken] = params;
@@ -113,10 +138,20 @@ class MockPool {
       return { rows: [row] };
     }
     if (/SELECT \* FROM orders WHERE transaction_ref IS NOT NULL/i.test(q)) {
-      const statusFilter = params[0] || '';
-      const rows = pgState.orders.filter(
-        o => o.transaction_ref && o.transaction_ref.trim().length >= 6 && (!statusFilter || o.status === statusFilter)
-      );
+      let rows = pgState.orders.filter(o => o.transaction_ref && o.transaction_ref.trim().length >= 6);
+      let idx = 0;
+      if (/AND status = \$/i.test(q)) {
+        const statusFilter = params[idx++];
+        if (statusFilter) rows = rows.filter(o => o.status === statusFilter);
+      }
+      if (/AND created_at >= \$/i.test(q)) {
+        const fromIso = params[idx++];
+        rows = rows.filter(o => new Date(o.created_at).getTime() >= new Date(fromIso).getTime());
+      }
+      if (/AND created_at <= \$/i.test(q)) {
+        const toIso = params[idx++];
+        rows = rows.filter(o => new Date(o.created_at).getTime() <= new Date(toIso).getTime());
+      }
       return { rows: rows.slice().reverse() };
     }
     if (/UPDATE orders[\s\n]*SET status = \$1, verified_at = \$2, admin_notes = \$3/i.test(q)) {
@@ -183,4 +218,42 @@ test('PostgreSQL orders, approvals, and SQLite hybrid property catalog work toge
   assert.equal(tracked.is_unlocked, true);
   assert.equal(tracked.status, 'verified');
   assert.ok(tracked.property_details && tracked.property_details.property_card_id);
+
+  // Import previous orders batch (both English & Hindi Excel headers + fallback date + merge upsert)
+  const importRes = await db.importOrdersBatch([
+    {
+      'ऑर्डर आईडी (Order ID)': 'PROP-OLD-001',
+      'स्थिति (Status)': 'सत्यापित (Verified)',
+      'प्रॉपर्टी कार्ड आईडी (Property ID)': 'UP1234567890',
+      'नागरिक का नाम (Owner Name)': 'राजेश कुमार',
+      'पिता / पति का नाम': 'महेश',
+      'ग्राम (Village)': 'अभैदोपुरा',
+      'ग्राम कोड': '124838',
+      'जनपद (District)': 'Agra',
+      'मोबाइल नंबर': '9811112222',
+      'शुल्क (Amount INR)': 299,
+      'UPI UTR / संदर्भ संख्या': '411223344556'
+    },
+    {
+      order_id: created.order_id,
+      status: 'verified',
+      admin_notes: 'Updated via backup merge',
+      amount: 299,
+      transaction_ref: '423987123456'
+    }
+  ], { fallbackDate: '2026-11-25' });
+
+  assert.equal(importRes.importedCount, 1);
+  assert.equal(importRes.updatedCount, 1);
+  assert.equal((await db.getOrdersAdmin()).length, 2);
+
+  // Date filter works cleanly for Last 30 Days vs older date range
+  const oldRange = await db.getOrdersAdmin('', { fromDate: '2026-11-01', toDate: '2026-11-30' });
+  assert.equal(oldRange.length, 1);
+  assert.equal(oldRange[0].order_id, 'PROP-OLD-001');
+
+  // Backup reminder date persists in settings
+  await db.updateSettings({ db_backup_due_date: '2027-01-23' });
+  const adminSettings = await db.getSettings(true);
+  assert.equal(adminSettings.db_backup_due_date, '2027-01-23');
 });

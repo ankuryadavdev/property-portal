@@ -48,8 +48,8 @@ app.use(cors({
 // Raw body MUST be registered BEFORE express.json() for Razorpay webhook HMAC verification
 app.use('/api/payments/razorpay-webhook', express.raw({ type: 'application/json' }));
 
-app.use(express.json({ limit: '5mb' }));
-app.use(express.urlencoded({ extended: true, limit: '5mb' }));
+app.use(express.json({ limit: '20mb' }));
+app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 
 // High-Performance In-Memory Route Cache for 1000+ Users/Min Throughput
 const routeCache = new Map();
@@ -1223,8 +1223,8 @@ app.get('/api/admin/audit-logs', requireAdminAuth, async (req, res) => {
 // 13. Admin: Get Orders (Protected)
 app.get('/api/admin/orders', requireAdminAuth, async (req, res) => {
   try {
-    const { status } = req.query;
-    const orders = await db.getOrdersAdmin(status);
+    const { status, from, to, lastDays } = req.query;
+    const orders = await db.getOrdersAdmin(status, { fromDate: from, toDate: to, lastDays });
     res.json({ success: true, orders });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -1346,17 +1346,19 @@ app.get('/api/admin/export-database', requireAdminAuth, async (req, res) => {
   }
 });
 
-// 15D. Admin: Export Orders to Excel (.xlsx) with Status Filter (Protected)
+// 15D. Admin: Export Orders to Excel (.xlsx) with Status & Date Filter (Protected)
 app.get('/api/admin/orders/export-excel', requireAdminAuth, async (req, res) => {
   try {
-    const { status } = req.query;
+    const { status, from, to, lastDays } = req.query;
     const filterStatus = (status && status !== 'all') ? status.toLowerCase() : '';
-    const orders = await db.getOrdersAdmin(filterStatus);
+    const orders = await db.getOrdersAdmin(filterStatus, { fromDate: from, toDate: to, lastDays });
 
     const formattedRows = orders.map((o, idx) => ({
       'क्र. सं. (S.No)': idx + 1,
       'ऑर्डर आईडी (Order ID)': o.order_id || '--',
       'स्थिति (Status)': o.status === 'verified' ? 'सत्यापित (Verified)' : (o.status === 'pending' ? 'लंबित (Pending)' : 'अस्वीकृत (Rejected)'),
+      'प्रॉपर्टी कार्ड आईडी (Property ID)': o.property_card_id || '--',
+      'संपत्ति रिकॉर्ड आईडी (Property Ref)': o.property_id || '--',
       'नागरिक का नाम (Owner Name)': o.owner_name || '--',
       'पिता / पति का नाम': o.father_name || '--',
       'ग्राम (Village)': o.village_name || '--',
@@ -1367,18 +1369,18 @@ app.get('/api/admin/orders/export-excel', requireAdminAuth, async (req, res) => 
       'UPI UTR / संदर्भ संख्या': o.transaction_ref || 'उपलब्ध नहीं',
       'अनुरोध दिनांक (Created At)': o.created_at || '--',
       'सत्यापन दिनांक (Verified At)': o.verified_at || '--',
-      'व्यवस्थापक टिप्पणी (Notes)': o.admin_notes || ''
+      'व्यवस्थापक टिप्पणी (Notes)': o.admin_notes || '',
+      'ऑर्डर टोकन (Order Token)': o.order_token || ''
     }));
 
     const wb = xlsx.utils.book_new();
     const ws = xlsx.utils.json_to_sheet(formattedRows);
 
-    // Auto-fit column widths
     ws['!cols'] = [
-      { wch: 8 }, { wch: 22 }, { wch: 18 }, { wch: 22 },
-      { wch: 22 }, { wch: 18 }, { wch: 12 }, { wch: 18 },
-      { wch: 15 }, { wch: 14 }, { wch: 22 }, { wch: 22 },
-      { wch: 22 }, { wch: 25 }
+      { wch: 8 }, { wch: 22 }, { wch: 18 }, { wch: 22 }, { wch: 16 },
+      { wch: 22 }, { wch: 22 }, { wch: 18 }, { wch: 12 }, { wch: 18 },
+      { wch: 15 }, { wch: 14 }, { wch: 22 }, { wch: 24 }, { wch: 24 },
+      { wch: 25 }, { wch: 36 }
     ];
 
     xlsx.utils.book_append_sheet(wb, ws, 'Orders_Report');
@@ -1390,6 +1392,119 @@ app.get('/api/admin/orders/export-excel', requireAdminAuth, async (req, res) => 
     res.send(buffer);
   } catch (err) {
     console.error('Excel export error:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 15D-JSON. Admin: Lightweight Orders Backup Export (.json) with Status & Date Filter (Protected)
+app.get('/api/admin/orders/export-json', requireAdminAuth, async (req, res) => {
+  try {
+    const { status, from, to, lastDays } = req.query;
+    const filterStatus = (status && status !== 'all') ? status.toLowerCase() : '';
+    const orders = await db.getOrdersAdmin(filterStatus, { fromDate: from, toDate: to, lastDays });
+    const settings = await db.getSettings(true);
+
+    const exportedAt = new Date().toISOString();
+    await db.updateSettings({ last_backup_at: exportedAt });
+
+    const payload = {
+      type: 'property_portal_orders_backup',
+      version: 1,
+      exported_at: exportedAt,
+      filters: { status: filterStatus || 'all', from: from || null, to: to || null, lastDays: lastDays || null },
+      total: orders.length,
+      orders,
+      settings: {
+        upi_id: settings.upi_id,
+        merchant_name: settings.merchant_name,
+        price: settings.price,
+        db_backup_due_date: settings.db_backup_due_date || ''
+      }
+    };
+
+    const statusSuffix = filterStatus ? `_${filterStatus}` : '_all';
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="Orders_Backup${statusSuffix}_${exportedAt.slice(0, 10)}.json"`);
+    res.send(JSON.stringify(payload, null, 2));
+  } catch (err) {
+    console.error('Orders JSON export error:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+const multer = require('multer');
+const uploadOrdersImport = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 20 * 1024 * 1024 }
+});
+
+// 15D-IMPORT. Admin: Upload & Merge Previous Orders from .json / .xlsx / .xls / .csv (Protected)
+app.post('/api/admin/orders/import', requireAdminAuth, uploadOrdersImport.single('orders_file'), async (req, res) => {
+  const ip = req.ip || req.connection.remoteAddress || 'unknown';
+  try {
+    let rawOrders = null;
+    const fallbackDate = (req.body?.fallbackDate || req.query?.fallbackDate || '').trim();
+    const defaultStatus = (req.body?.defaultStatus || 'verified').trim();
+
+    if (req.file && req.file.buffer) {
+      const ext = path.extname(req.file.originalname || '').toLowerCase();
+      if (ext === '.json') {
+        const parsed = JSON.parse(req.file.buffer.toString('utf8'));
+        rawOrders = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.orders) ? parsed.orders : null);
+      } else if (['.xlsx', '.xls', '.csv'].includes(ext)) {
+        const wb = xlsx.read(req.file.buffer, { type: 'buffer' });
+        const firstSheet = wb.SheetNames[0];
+        if (!firstSheet) {
+          return res.status(400).json({ success: false, error: 'Excel/CSV फ़ाइल में कोई डेटा शीट नहीं मिली।' });
+        }
+        rawOrders = xlsx.utils.sheet_to_json(wb.Sheets[firstSheet], { defval: '' });
+      } else {
+        return res.status(400).json({ success: false, error: 'केवल .json, .xlsx, .xls या .csv फ़ाइल अपलोड करें।' });
+      }
+    } else if (req.body) {
+      rawOrders = Array.isArray(req.body) ? req.body : (Array.isArray(req.body.orders) ? req.body.orders : null);
+    }
+
+    if (!Array.isArray(rawOrders) || rawOrders.length === 0) {
+      return res.status(400).json({ success: false, error: 'अपलोड की गई फ़ाइल में कोई ऑर्डर रिकॉर्ड नहीं मिला।' });
+    }
+
+    const result = await db.importOrdersBatch(rawOrders, { fallbackDate, defaultStatus });
+
+    const nextDueDate = (req.body?.nextDueDate || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(nextDueDate)) {
+      await db.updateSettings({ db_backup_due_date: nextDueDate });
+    }
+
+    await db.logSecurityEvent('orders_imported', ip, {
+      admin: req.admin?.username,
+      ...result
+    }, 'success');
+
+    res.json({
+      success: true,
+      message: `ऑर्डर डेटा सफलतापूर्वक अपलोड व मर्ज हो गया! (नए: ${result.importedCount}, अपडेट: ${result.updatedCount})`,
+      ...result
+    });
+  } catch (err) {
+    console.error('Orders import error:', err);
+    res.status(500).json({ success: false, error: err.message || 'ऑर्डर डेटा अपलोड करने में त्रुटि।' });
+  }
+});
+
+// 15D-SCHED. Admin: Save DB Backup / Upload Reminder Date (Protected)
+app.post('/api/admin/orders/backup-schedule', requireAdminAuth, async (req, res) => {
+  const ip = req.ip || req.connection.remoteAddress || 'unknown';
+  try {
+    const dueDate = String(req.body?.db_backup_due_date || '').trim();
+    if (dueDate && !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+      return res.status(400).json({ success: false, error: 'कृपया सही दिनांक (YYYY-MM-DD) चुनें।' });
+    }
+    const updated = await db.updateSettings({ db_backup_due_date: dueDate });
+    routeCache.delete('settings:public');
+    await db.logSecurityEvent('backup_schedule_updated', ip, { db_backup_due_date: dueDate, admin: req.admin?.username }, 'success');
+    res.json({ success: true, db_backup_due_date: updated.db_backup_due_date || '' });
+  } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -1479,7 +1594,7 @@ app.post('/api/admin/settings', requireAdminAuth, async (req, res) => {
   const ip = req.ip || req.connection.remoteAddress || 'unknown';
   try {
     const { 
-      upi_id, merchant_name, price, auto_verify_demo,
+      upi_id, merchant_name, price, auto_verify_demo, db_backup_due_date,
       smtp_host, smtp_port, smtp_user, smtp_pass, notify_email
     } = req.body;
     const updateData = {};
@@ -1487,6 +1602,7 @@ app.post('/api/admin/settings', requireAdminAuth, async (req, res) => {
     if (merchant_name !== undefined) updateData.merchant_name = String(merchant_name).trim();
     if (price !== undefined) updateData.price = Math.max(0, parseFloat(price) || 80);
     if (auto_verify_demo !== undefined) updateData.auto_verify_demo = Boolean(auto_verify_demo);
+    if (db_backup_due_date !== undefined) updateData.db_backup_due_date = String(db_backup_due_date).trim();
     
     // SMTP fields
     if (smtp_host !== undefined) updateData.smtp_host = String(smtp_host).trim();
@@ -1507,8 +1623,6 @@ app.post('/api/admin/settings', requireAdminAuth, async (req, res) => {
 });
 
 // Multer Storage for QR Code Image Uploads (Memory -> PostgreSQL + disk fallback)
-const multer = require('multer');
-
 const uploadQr = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 }, // 5MB max

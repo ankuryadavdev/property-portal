@@ -769,6 +769,8 @@ const db = {
       auto_verify_demo: Boolean(settingsData.auto_verify_demo),
       require_portal_auth: settingsData.require_portal_auth !== false,
       qr_updated_at: settingsData.qr_updated_at ? Number(settingsData.qr_updated_at) : null,
+      db_backup_due_date: settingsData.db_backup_due_date || '',
+      last_backup_at: settingsData.last_backup_at || '',
       admin_pin: settingsData.admin_pin || '890084',
       smtp_host: settingsData.smtp_host || '',
       smtp_port: settingsData.smtp_port || '587',
@@ -1538,13 +1540,34 @@ const db = {
     }
   },
 
-  async getOrdersAdmin(filterStatus = '') {
+  async getOrdersAdmin(filterStatus = '', options = {}) {
+    const { fromDate, toDate, lastDays } = options || {};
+    let fromIso = null;
+    let toIso = null;
+
+    if (lastDays && !isNaN(Number(lastDays)) && Number(lastDays) > 0) {
+      fromIso = new Date(Date.now() - Number(lastDays) * 24 * 60 * 60 * 1000).toISOString();
+    } else if (fromDate && /^\d{4}-\d{2}-\d{2}$/.test(String(fromDate).trim())) {
+      fromIso = `${String(fromDate).trim()}T00:00:00.000Z`;
+    }
+    if (toDate && /^\d{4}-\d{2}-\d{2}$/.test(String(toDate).trim())) {
+      toIso = `${String(toDate).trim()}T23:59:59.999Z`;
+    }
+
     if (usePostgres) {
       let q = "SELECT * FROM orders WHERE transaction_ref IS NOT NULL AND LENGTH(TRIM(transaction_ref)) >= 6";
       const params = [];
       if (filterStatus) {
         params.push(filterStatus);
-        q += ' AND status = $1';
+        q += ` AND status = $${params.length}`;
+      }
+      if (fromIso) {
+        params.push(fromIso);
+        q += ` AND created_at >= $${params.length}`;
+      }
+      if (toIso) {
+        params.push(toIso);
+        q += ` AND created_at <= $${params.length}`;
       }
       q += ' ORDER BY id DESC';
       const res = await pool.query(q, params);
@@ -1555,7 +1578,178 @@ const db = {
     if (filterStatus) {
       list = list.filter(o => o.status === filterStatus);
     }
+    if (fromIso) {
+      const fromMs = new Date(fromIso).getTime();
+      list = list.filter(o => new Date(o.created_at || 0).getTime() >= fromMs);
+    }
+    if (toIso) {
+      const toMs = new Date(toIso).getTime();
+      list = list.filter(o => new Date(o.created_at || 0).getTime() <= toMs);
+    }
     return list.sort((a, b) => b.id - a.id);
+  },
+
+  async importOrdersBatch(rawRows = [], options = {}) {
+    const crypto = require('crypto');
+    const fallbackDateRaw = String(options.fallbackDate || '').trim();
+    const fallbackIso = /^\d{4}-\d{2}-\d{2}$/.test(fallbackDateRaw)
+      ? `${fallbackDateRaw}T12:00:00.000Z`
+      : new Date().toISOString();
+
+    function parseRowDate(val, fallback) {
+      if (!val || val === '--') return fallback;
+      if (typeof val === 'number' && val > 20000 && val < 90000) {
+        // Excel serial date
+        return new Date(Math.round((val - 25569) * 86400 * 1000)).toISOString();
+      }
+      const str = String(val).trim();
+      const d = new Date(str);
+      if (!isNaN(d.getTime())) return d.toISOString();
+      // Support DD/MM/YYYY or DD-MM-YYYY
+      const dm = /^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/.exec(str);
+      if (dm) {
+        const parsed = new Date(`${dm[3]}-${dm[2].padStart(2, '0')}-${dm[1].padStart(2, '0')}T12:00:00.000Z`);
+        if (!isNaN(parsed.getTime())) return parsed.toISOString();
+      }
+      return fallback;
+    }
+
+    function normalizeStatus(raw) {
+      const s = String(raw || '').toLowerCase();
+      if (s.includes('verified') || s.includes('सत्यापित') || s.includes('approved') || s.includes('complete')) return 'verified';
+      if (s.includes('rejected') || s.includes('अस्वीकृत') || s.includes('failed')) return 'rejected';
+      return 'pending';
+    }
+
+    function pickField(obj, keys) {
+      for (const k of keys) {
+        if (obj[k] !== undefined && obj[k] !== null && String(obj[k]).trim() !== '' && String(obj[k]).trim() !== '--') {
+          return obj[k];
+        }
+      }
+      return '';
+    }
+
+    const normalized = [];
+    let skippedCount = 0;
+
+    for (let i = 0; i < (rawRows || []).length; i++) {
+      const r = rawRows[i];
+      if (!r || typeof r !== 'object') { skippedCount++; continue; }
+
+      const ownerName = String(pickField(r, ['owner_name', 'नागरिक का नाम (Owner Name)', 'नागरिक का नाम', 'Owner Name', 'owner'])).trim();
+      const rawMobile = String(pickField(r, ['user_mobile', 'मोबाइल नंबर', 'Mobile', 'mobile', 'phone'])).replace(/\D/g, '').slice(-10);
+      const rawUtr = String(pickField(r, ['transaction_ref', 'UPI UTR / संदर्भ संख्या', 'UTR', 'utr', 'Ref No'])).trim();
+      const rawOrderId = String(pickField(r, ['order_id', 'ऑर्डर आईडी (Order ID)', 'Order ID'])).trim();
+
+      if (!ownerName && !rawMobile && !rawUtr && !rawOrderId) {
+        skippedCount++;
+        continue;
+      }
+
+      const orderId = rawOrderId || (`IMP-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`);
+      const orderToken = String(pickField(r, ['order_token', 'ऑर्डर टोकन (Order Token)', 'Order Token'])).trim() || crypto.randomBytes(24).toString('hex');
+      const status = normalizeStatus(pickField(r, ['status', 'स्थिति (Status)', 'Status']) || options.defaultStatus || 'verified');
+      const createdAt = parseRowDate(pickField(r, ['created_at', 'अनुरोध दिनांक (Created At)', 'Created At', 'Date']), fallbackIso);
+      const verifiedRaw = pickField(r, ['verified_at', 'सत्यापन दिनांक (Verified At)', 'Verified At']);
+      const verifiedAt = status === 'verified' ? parseRowDate(verifiedRaw, createdAt) : null;
+      const utrClean = rawUtr && rawUtr !== 'उपलब्ध नहीं' ? rawUtr : `IMP${orderId.replace(/[^A-Za-z0-9]/g, '').slice(-10)}`;
+
+      normalized.push({
+        order_id: orderId,
+        order_token: orderToken,
+        property_id: String(pickField(r, ['property_id', 'संपत्ति रिकॉर्ड आईडी (Property Ref)', 'Property Ref']) || '0').trim(),
+        property_card_id: String(pickField(r, ['property_card_id', 'प्रॉपर्टी कार्ड आईडी (Property ID)', 'Property ID']) || '').trim(),
+        owner_name: ownerName || 'नागरिक',
+        father_name: String(pickField(r, ['father_name', 'पिता / पति का नाम', 'Father Name']) || '').trim(),
+        village_code: String(pickField(r, ['village_code', 'ग्राम कोड', 'Village Code']) || '').trim(),
+        village_name: String(pickField(r, ['village_name', 'ग्राम (Village)', 'Village']) || '').trim(),
+        district_name: String(pickField(r, ['district_name', 'जनपद (District)', 'District']) || '').trim(),
+        user_mobile: rawMobile || '9999999999',
+        amount: parseFloat(pickField(r, ['amount', 'शुल्क (Amount INR)', 'Amount'])) || 80.00,
+        upi_id: String(pickField(r, ['upi_id', 'UPI ID']) || '').trim(),
+        transaction_ref: utrClean,
+        status,
+        created_at: createdAt,
+        verified_at: verifiedAt,
+        admin_notes: String(pickField(r, ['admin_notes', 'व्यवस्थापक टिप्पणी (Notes)', 'Notes']) || '').trim()
+      });
+    }
+
+    let importedCount = 0;
+    let updatedCount = 0;
+
+    if (usePostgres) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const o of normalized) {
+          const existing = await client.query('SELECT order_id FROM orders WHERE order_id = $1 LIMIT 1', [o.order_id]);
+          if (existing.rows.length > 0) {
+            await client.query(`
+              UPDATE orders SET
+                property_id = COALESCE(NULLIF($2, '0'), property_id),
+                property_card_id = COALESCE(NULLIF($3, ''), property_card_id),
+                owner_name = COALESCE(NULLIF($4, ''), owner_name),
+                father_name = COALESCE(NULLIF($5, ''), father_name),
+                village_code = COALESCE(NULLIF($6, ''), village_code),
+                village_name = COALESCE(NULLIF($7, ''), village_name),
+                district_name = COALESCE(NULLIF($8, ''), district_name),
+                user_mobile = COALESCE(NULLIF($9, '9999999999'), user_mobile),
+                amount = $10,
+                transaction_ref = COALESCE(NULLIF($11, ''), transaction_ref),
+                status = $12,
+                verified_at = COALESCE($13, verified_at),
+                admin_notes = COALESCE(NULLIF($14, ''), admin_notes),
+                updated_at = CURRENT_TIMESTAMP
+              WHERE order_id = $1
+            `, [
+              o.order_id, o.property_id, o.property_card_id, o.owner_name, o.father_name,
+              o.village_code, o.village_name, o.district_name, o.user_mobile, o.amount,
+              o.transaction_ref, o.status, o.verified_at, o.admin_notes
+            ]);
+            updatedCount++;
+          } else {
+            await client.query(`
+              INSERT INTO orders (
+                order_id, order_token, property_id, property_card_id, owner_name, father_name,
+                village_code, village_name, district_name, user_mobile, amount, upi_id,
+                transaction_ref, status, created_at, verified_at, admin_notes
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+              ON CONFLICT (order_token) DO NOTHING
+            `, [
+              o.order_id, o.order_token, o.property_id, o.property_card_id, o.owner_name, o.father_name,
+              o.village_code, o.village_name, o.district_name, o.user_mobile, o.amount, o.upi_id,
+              o.transaction_ref, o.status, o.created_at, o.verified_at, o.admin_notes
+            ]);
+            importedCount++;
+          }
+        }
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+      return { totalRead: rawRows.length, importedCount, updatedCount, skippedCount };
+    }
+
+    loadLocalDbFromDisk();
+    for (const o of normalized) {
+      const idx = localDb.orders.findIndex(ex => ex.order_id === o.order_id);
+      if (idx !== -1) {
+        localDb.orders[idx] = { ...localDb.orders[idx], ...o, id: localDb.orders[idx].id };
+        updatedCount++;
+      } else {
+        o.id = localDb.orders.length + 1;
+        localDb.orders.push(o);
+        importedCount++;
+      }
+    }
+    saveLocalDb();
+    rebuildMemoryIndexes();
+    return { totalRead: rawRows.length, importedCount, updatedCount, skippedCount };
   },
 
   async clearAllOrders() {
