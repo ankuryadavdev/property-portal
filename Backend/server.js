@@ -1613,6 +1613,15 @@ app.post('/api/admin/reimport', requireAdminAuth, async (req, res) => {
   }
 });
 
+// Health & Persistence Diagnostics Endpoint (safe, non-sensitive)
+app.get('/api/health', (req, res) => {
+  res.json({
+    success: true,
+    storage: db.isPostgres() ? 'postgres_permanent' : 'local_json_ephemeral',
+    persistent: db.isPostgres()
+  });
+});
+
 // Fallback HTML routing for Single Page Navigation
 app.use((req, res, next) => {
   if (req.method !== 'GET') return next();

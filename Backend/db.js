@@ -9,6 +9,8 @@ const { hashPassword, verifyPassword } = require('./auth');
 const dbUrl = process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/property_portal';
 let pool = null;
 let usePostgres = false;
+let postgresHasVillages = false;
+let postgresHasProperties = false;
 
 // Fallback SQLite/JSON Storage for high availability
 const dataDir = path.join(__dirname, 'data');
@@ -361,9 +363,11 @@ function saveLocalDb() {
 
 async function initDB() {
   try {
+    const isLocalPg = /localhost|127\.0\.0\.1/i.test(dbUrl) || /sslmode=disable/i.test(dbUrl);
     pool = new Pool({
       connectionString: dbUrl,
-      connectionTimeoutMillis: 3000
+      connectionTimeoutMillis: 12000,
+      ...(isLocalPg ? {} : { ssl: { rejectUnauthorized: false } })
     });
     
     // Test postgres connection
@@ -478,13 +482,14 @@ async function initDB() {
       );
     `);
 
-    // Insert default settings in postgres
+    // Insert default settings in postgres from active config if missing
     const defaultSettings = [
-      ['upi_id', 'paytmqr28100505010113f38012u8a6@paytm'],
-      ['merchant_name', 'Gram Panchayat Property Portal'],
-      ['price', '80.00'],
-      ['admin_pin', '123456'],
-      ['auto_verify_demo', 'false']
+      ['upi_id', String(localDb.settings?.upi_id || 'ayts7667-1@okhdfcbank')],
+      ['merchant_name', String(localDb.settings?.merchant_name || 'Gram Panchayat Property Portal')],
+      ['price', String(localDb.settings?.price || '299.00')],
+      ['admin_pin', String(localDb.settings?.admin_pin || '890084')],
+      ['auto_verify_demo', String(Boolean(localDb.settings?.auto_verify_demo))],
+      ['require_portal_auth', String(localDb.settings?.require_portal_auth !== false)]
     ];
 
     for (const [k, v] of defaultSettings) {
@@ -494,11 +499,19 @@ async function initDB() {
       );
     }
 
+    // Detect whether catalog data (villages/properties) lives in Postgres or local SQLite/JSON
+    const vCnt = await client.query('SELECT COUNT(*)::int AS cnt FROM villages');
+    const pCnt = await client.query('SELECT COUNT(*)::int AS cnt FROM properties');
+    postgresHasVillages = (vCnt.rows[0]?.cnt || 0) > 0;
+    postgresHasProperties = (pCnt.rows[0]?.cnt || 0) > 0;
+
     client.release();
-    console.log('[PostgreSQL] Database schema initialized.');
+    console.log(`[PostgreSQL] Schema ready. Permanent orders/settings enabled. Catalog source: ${postgresHasProperties ? 'PostgreSQL' : 'SQLite/Local'}`);
   } catch (err) {
     console.warn(`[DB] PostgreSQL not directly available (${err.message}). Using unified high-speed local engine.`);
     usePostgres = false;
+    postgresHasVillages = false;
+    postgresHasProperties = false;
   }
 }
 
@@ -823,7 +836,7 @@ const db = {
   },
 
   async getTehsilsByDistrict(districtName) {
-    if (usePostgres) {
+    if (usePostgres && postgresHasVillages) {
       const res = await pool.query(
         'SELECT DISTINCT tehsil FROM villages WHERE LOWER(district_name) = LOWER($1) AND tehsil IS NOT NULL AND tehsil != \'\' ORDER BY tehsil',
         [districtName]
@@ -837,7 +850,7 @@ const db = {
   },
 
   async getVillagesByDistrict(districtName, tehsil = '') {
-    if (usePostgres) {
+    if (usePostgres && postgresHasVillages) {
       let query = 'SELECT id, village_code, village_name, district_name, tehsil, total_records FROM villages WHERE LOWER(district_name) = LOWER($1)';
       const params = [districtName];
       if (tehsil && tehsil.trim() !== '' && tehsil.toLowerCase() !== 'all') {
@@ -861,7 +874,7 @@ const db = {
   async findVillageByCode(villageCode) {
     if (!villageCode) return null;
     const clean = String(villageCode).trim();
-    if (usePostgres) {
+    if (usePostgres && postgresHasVillages) {
       const res = await pool.query('SELECT * FROM villages WHERE village_code = $1 LIMIT 1', [clean]);
       return res.rows[0] || null;
     }
@@ -870,7 +883,7 @@ const db = {
   },
 
   async getAvailableCoverage() {
-    if (usePostgres) {
+    if (usePostgres && postgresHasVillages) {
       const res = await pool.query(`
         SELECT 
           'Uttar Pradesh' as state_name,
@@ -928,7 +941,7 @@ const db = {
   async getVillageProperties(districtName, villageCode, search = '', page = 1, limit = 50) {
     const offset = (page - 1) * limit;
     
-    if (usePostgres) {
+    if (usePostgres && postgresHasProperties) {
       let query = `
         SELECT id, record_id, variable_id, property_card_id, owner_name, father_name, mobile_no, total_area, built_area, open_area, 
                village_code, village_name, district_name, tehsil, distribution_date, remarks,
@@ -1076,8 +1089,8 @@ const db = {
       return { total: 0, page, limit, totalPages: 0, records: [] };
     }
 
-    // 1. If Postgres is used
-    if (usePostgres) {
+    // 1. If Postgres actually holds catalog properties
+    if (usePostgres && postgresHasProperties) {
       let query = `
         SELECT id, record_id, variable_id, property_card_id, owner_name, father_name, mobile_no, total_area, built_area, open_area, 
                village_code, village_name, district_name, tehsil, distribution_date, remarks,
@@ -1171,12 +1184,12 @@ const db = {
   },
 
   async getPropertyById(id) {
-    if (usePostgres) {
-      const res = await pool.query('SELECT * FROM properties WHERE id = $1', [id]);
-      return res.rows[0] || null;
+    const strId = String(id || '').trim();
+    if (usePostgres && postgresHasProperties && /^\d+$/.test(strId)) {
+      const res = await pool.query('SELECT * FROM properties WHERE id = $1', [parseInt(strId, 10)]);
+      if (res.rows[0]) return res.rows[0];
     }
     loadLocalDbFromDisk();
-    const strId = String(id).trim();
 
     // 1. If id format is distIdx_propCounter e.g. "1_100"
     if (strId.includes('_')) {
@@ -1278,7 +1291,31 @@ const db = {
       admin_notes: ''
     };
 
-    // Store in ephemeral map so it's ready when user submits UTR
+    // Persist draft order immediately in PostgreSQL so restart/sleep never loses order amount/details before UTR submit
+    if (usePostgres) {
+      await pool.query(`
+        INSERT INTO orders (
+          order_id, order_token, property_id, property_card_id, owner_name, father_name,
+          village_code, village_name, district_name, user_mobile, amount, upi_id, status
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending')
+        ON CONFLICT (order_id) DO NOTHING
+      `, [
+        orderData.order_id,
+        orderData.order_token,
+        String(orderData.property_id),
+        orderData.property_card_id || '',
+        orderData.owner_name || '',
+        orderData.father_name || '',
+        orderData.village_code || '',
+        orderData.village_name || '',
+        orderData.district_name || '',
+        orderData.user_mobile || '9999999999',
+        Number(orderData.amount) || 80.00,
+        orderData.upi_id || ''
+      ]);
+    }
+
+    // Store in ephemeral map as fast lookup cache
     if (!indexes.pendingDraftOrders) indexes.pendingDraftOrders = new Map();
     indexes.pendingDraftOrders.set(orderId, orderData);
     indexes.pendingDraftOrders.set(orderToken, orderData);
@@ -1315,17 +1352,20 @@ const db = {
       if (existing.rows.length > 0) {
         const res = await pool.query(`
           UPDATE orders
-          SET transaction_ref = $1, user_mobile = COALESCE($2, user_mobile), status = 'pending'
+          SET transaction_ref = $1, user_mobile = COALESCE($2, user_mobile), status = 'pending', updated_at = CURRENT_TIMESTAMP
           WHERE (order_id = $3 OR order_token = $4)
           RETURNING *
         `, [cleanRef, userMobile, orderId, orderToken]);
         return res.rows[0];
       }
 
-      // Otherwise, insert new submitted order
+      // Otherwise, insert new submitted order using draft or live settings
       const draft = indexes.pendingDraftOrders ? (indexes.pendingDraftOrders.get(orderId) || indexes.pendingDraftOrders.get(orderToken)) : null;
       const propId = propertyId || (draft ? draft.property_id : null);
       const prop = propId ? await this.getPropertyById(propId) : null;
+      const activeSettings = await this.getSettings(false);
+      const orderAmount = Number(draft?.amount || activeSettings?.price || 80.00);
+      const orderUpiId = String(draft?.upi_id || activeSettings?.upi_id || '');
 
       const res = await pool.query(`
         INSERT INTO orders (
@@ -1334,10 +1374,10 @@ const db = {
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending')
         RETURNING *
       `, [
-        orderId, orderToken, prop?.id || 0, prop?.property_card_id || '',
+        orderId, orderToken, String(prop?.id || propId || '0'), prop?.property_card_id || (draft ? draft.property_card_id : ''),
         prop?.owner_name || (draft ? draft.owner_name : ''), prop?.father_name || (draft ? draft.father_name : ''),
         prop?.village_code || (draft ? draft.village_code : ''), prop?.village_name || (draft ? draft.village_name : ''),
-        prop?.district_name || (draft ? draft.district_name : ''), userMobile, 80.00, '', cleanRef
+        prop?.district_name || (draft ? draft.district_name : ''), userMobile, orderAmount, orderUpiId, cleanRef
       ]);
       return res.rows[0];
     }
@@ -1549,7 +1589,7 @@ const db = {
     if (usePostgres) {
       const res = await pool.query(`
         UPDATE orders
-        SET status = $1, verified_at = $2, admin_notes = $3
+        SET status = $1, verified_at = $2, admin_notes = $3, updated_at = CURRENT_TIMESTAMP
         WHERE order_id = $4 OR id = $5
         RETURNING *
       `, [action, verifiedAt, adminNotes, orderId, isNaN(orderId) ? 0 : parseInt(orderId, 10)]);
